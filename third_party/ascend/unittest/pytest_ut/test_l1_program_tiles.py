@@ -52,7 +52,13 @@ def test_program_grid_and_stride_predicate(tmp_path):
     for grid in ((0, 1, 1), (1, -1, 1), (1, 1, 0), (1 << 30, 2, 1),
                  (1 << 30, 1, 2), ((1 << 31) - 1, (1 << 31) - 1, 2)):
         assert not valid(*grid, 128, 128)
-    assert not valid(4, 128, 1, 127, 128)
+    # Source rows retain their exact live width, which may be narrower than
+    # the allocated tile. Overlapping readonly source rows also retain their
+    # original semantics through the row-wise DMA fallback.
+    assert valid(4, 128, 1, 127, 128)
+    assert valid(4, 128, 1, 1, 3)
+    assert not valid(4, 128, 1, 0, 128)
+    assert not valid(4, 128, 1, 128, -1)
     assert not valid(4, 128, 1, 128, 1 << 31)
 
 

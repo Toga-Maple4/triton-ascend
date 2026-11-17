@@ -247,7 +247,10 @@ def emit_runtime_guards(contract, constants, signature, max_physical_blocks):
         stride = launch["resident_stride"]
         names = tuple(f"input_stride_{i}" for i in range(len(guard["roles"]["inputs"])))
         params = ''.join(f", int64_t {name}" for name in names)
-        checks = ' || '.join(f"{name} < {bn} || {name} > {INT32_MAX}LL" for name in names)
+        # The allocation width is not the transferred width. Original live
+        # rectangles are preserved; the DMA helper checks its actual row length
+        # before grouping and otherwise copies each original row independently.
+        checks = ' || '.join(f"{name} <= 0 || {name} > {INT32_MAX}LL" for name in names)
         predicate = f'''
 static bool valid_program_tiles(int gridX, int gridY, int gridZ{params}) {{
   if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return false;

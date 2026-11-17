@@ -61,6 +61,44 @@ bool isAddPtrOffsetCombinable(Value first, Value second) {
   return false;
 }
 
+// Reconstruct a flattened index before pointer analysis: (x / d) * d + x % d.
+// The quotient and remainder must have the same signedness and operands. Keep
+// overflow-flagged arithmetic and exceptional divisors unchanged; this rule must
+// not erase poison/undefined-execution conditions or infer runtime contiguity.
+template <typename DivOp, typename RemOp>
+class CombineDivRemIndexPattern : public OpRewritePattern<arith::AddIOp> {
+public:
+  using OpRewritePattern<arith::AddIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddIOp add,
+                                PatternRewriter &rewriter) const override {
+    if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+      return failure();
+    for (unsigned side = 0; side != 2; ++side) {
+      auto mul = add->getOperand(side).getDefiningOp<arith::MulIOp>();
+      auto rem = add->getOperand(1 - side).template getDefiningOp<RemOp>();
+      if (!mul || !rem ||
+          mul.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+        continue;
+      llvm::APInt divisor;
+      if (!matchPattern(rem.getRhs(), m_ConstantInt(&divisor)) ||
+          divisor.isZero() ||
+          (std::is_same_v<DivOp, arith::DivSIOp> && divisor.isAllOnes()))
+        continue;
+      for (unsigned factor = 0; factor != 2; ++factor) {
+        auto div = mul->getOperand(factor).template getDefiningOp<DivOp>();
+        if (div && div.getLhs() == rem.getLhs() &&
+            div.getRhs() == rem.getRhs() &&
+            mul->getOperand(1 - factor) == rem.getRhs()) {
+          rewriter.replaceOp(add, rem.getLhs());
+          return success();
+        }
+      }
+    }
+    return failure();
+  }
+};
+
 // TODO(csigg): remove after next LLVM integrate.
 using FastMathFlags = arith::FastMathFlags;
 
@@ -282,6 +320,8 @@ public:
     RewritePatternSet patterns(context);
     ModuleOp m = getOperation();
 
+    patterns.add<CombineDivRemIndexPattern<arith::DivSIOp, arith::RemSIOp>,
+                 CombineDivRemIndexPattern<arith::DivUIOp, arith::RemUIOp>>(context);
     patterns.add<CombineDotAddIPattern>(context);
     patterns.add<CombineDotAddFPattern>(context);
     patterns.add<CombineSelectMaskedLoadPattern>(context);

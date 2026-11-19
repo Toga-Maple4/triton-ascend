@@ -34,3 +34,21 @@ def test_removed_legacy_environment_fails_clearly(monkeypatch):
 def test_gm_to_l1_public_api_is_exported():
     assert cann_extension.copy_from_gm_to_l1 is not None
     assert "copy_from_gm_to_l1" in cann_extension.__all__
+
+
+def test_ssbuf_release_trial_is_opt_in(monkeypatch):
+    monkeypatch.delenv("TRITON_L1_CACHE_PASS", raising=False)
+    ordinary = NPUOptions()
+    split = NPUOptions(enable_l1_program_split=True)
+    trial = NPUOptions(enable_l1_program_split=True,
+                       l1_program_split_trial_ssbuf_release=True)
+    assert ordinary.l1_program_split_trial_ssbuf_release is False
+    assert split.l1_program_split_trial_ssbuf_release is False
+    assert trial.l1_program_split_trial_ssbuf_release is True
+    assert split.hash() != trial.hash()
+
+
+def test_ssbuf_release_trial_requires_new_l1(monkeypatch):
+    monkeypatch.delenv("TRITON_L1_CACHE_PASS", raising=False)
+    with pytest.raises(ValueError, match="requires enable_l1_program_split"):
+        NPUOptions(l1_program_split_trial_ssbuf_release=True)

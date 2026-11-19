@@ -876,6 +876,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             ]
         if opt.enable_l1_program_split:
             _compile_option_list += ["--enable-program-split-mix=true"]
+            if opt.l1_program_split_trial_ssbuf_release:
+                _compile_option_list += ["--l1-prefetch-trial-ssbuf-release"]
 
         vf_fusion_mode = metadata["vf_fusion_mode"]
         if vf_fusion_mode is not None:
@@ -1512,11 +1514,15 @@ class NPUOptions:
     # New-L1 options; keep retired requests explicit rather than ignored.
     enable_l1_prefetch: bool = None
     enable_l1_program_split: bool = False
+    # Opt-in hardware-qualification trial; ordinary/default compilation is unchanged.
+    l1_program_split_trial_ssbuf_release: bool = False
     l1_pointer_args_noalias: bool = None
 
     def __post_init__(self, arch, rule_mask):
         if self.enable_l1_prefetch is not None or os.getenv("TRITON_L1_CACHE_PASS") == "1":
             raise ValueError("enable_l1_prefetch was removed; use enable_l1_program_split for New-L1")
+        if self.l1_program_split_trial_ssbuf_release and not self.enable_l1_program_split:
+            raise ValueError("l1_program_split_trial_ssbuf_release requires enable_l1_program_split")
         if self.enable_l1_program_split:
             object.__setattr__(self, "l1_pointer_args_noalias", True)
         from triton.backends.ascend import _apply_ascend_patch

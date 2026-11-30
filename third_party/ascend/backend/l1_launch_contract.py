@@ -15,6 +15,7 @@ REQUIRED_ROLES = {
     "tiles_2d": ("rows", "cols", "stride"),
     "flat_tiles": ("size",),
     "program_tiles": ("input_strides",),
+    "program_loop_tiles": ("input_strides",),
     "metadata_bounded_tiles": ("input_stride", "stride", "matrix_stride", "offsets"),
 }
 POINTER_BITS = {"*fp16": 16, "*bf16": 16, "*fp32": 32, "*fp64": 64,
@@ -42,9 +43,10 @@ def validate_runtime_contract(contract):
     _require(tile["element_bits"] in POINTER_BITS.values())
     mode = launch.get("distribution")
     extra = {"fixed": {"logical_programs"}, "half_grid": set(),
-             "resident_pairs": {"resident_stride"}}
+             "resident_pairs": {"resident_stride"},
+             "resident_adjacent": {"resident_stride", "ordinary_vector_stride", "paired_domains", "ancestor_domain"}}
     _require(isinstance(mode, str) and mode in extra)
-    grid_fields = {"logical_grid"} if kind == "program_tiles" else set()
+    grid_fields = {"logical_grid"} if kind in ("program_tiles", "program_loop_tiles") else set()
     _require(set(launch) == {"distribution", "allow_odd_grid"} | extra[mode] | grid_fields)
     if grid_fields:
         _require(launch["logical_grid"] == "xyz")
@@ -52,13 +54,19 @@ def validate_runtime_contract(contract):
     if mode == "fixed":
         n = launch["logical_programs"]
         _require(type(n) is int and 0 < n <= INT32_MAX and n % 2 == 0)
-    if mode == "resident_pairs":
+    if mode in ("resident_pairs", "resident_adjacent"):
         n = launch["resident_stride"]
         _require(type(n) is int and 0 < n <= INT32_MAX // 2)
+    if mode == "resident_adjacent":
+        _require(type(launch["paired_domains"]) is bool)
+        _require(type(launch["ancestor_domain"]) is bool)
+        _require(not (launch["paired_domains"] and launch["ancestor_domain"]))
+        _require(type(launch["ordinary_vector_stride"]) is int and
+                 launch["ordinary_vector_stride"] == 2 * launch["resident_stride"])
     # Stage-c compatibility boundary: preserve the existing physical schedules.
     # This coupling is not intrinsic to schema 2; schedule unification must lift
     # it together with the backend realization and its runtime premises.
-    expected = "fixed" if kind == "fixed_programs" else "half_grid" if kind in ("tiles_2d", "persistent_tiles") else "resident_pairs"
+    expected = "resident_adjacent" if kind == "program_loop_tiles" else "fixed" if kind == "fixed_programs" else "half_grid" if kind in ("tiles_2d", "persistent_tiles") else "resident_pairs"
     _require(mode == expected and launch["allow_odd_grid"] == (kind in ("flat_tiles", "program_tiles")))
     if kind == "persistent_tiles":
         _require(guard["tile_mode"] == "full")
@@ -69,7 +77,7 @@ def validate_runtime_contract(contract):
     roles = guard["roles"]
     _require(isinstance(roles, dict) and set(roles) == {"inputs", "output"} | set(REQUIRED_ROLES[kind]))
     _require(isinstance(roles["inputs"], list) and bool(roles["inputs"]))
-    if kind == "program_tiles":
+    if kind in ("program_tiles", "program_loop_tiles"):
         _require(guard["tile_mode"] == "partial" and
                  isinstance(roles["input_strides"], list) and
                  len(roles["input_strides"]) == len(roles["inputs"]))
@@ -97,7 +105,7 @@ def validate_runtime_contract(contract):
         _require(set(stride) == {"const", "type"} and stride["const"] > 0
                  and stride["const"] % tile["cols"] == 0)
     _require(len(set(pointers)) == len(pointers), "overlapping program-split pointer roles")
-    payloads = roles["inputs"] + ([] if kind == "program_tiles" else [roles["output"]])
+    payloads = roles["inputs"] + ([] if kind in ("program_tiles", "program_loop_tiles") else [roles["output"]])
     _require(len({r["type"] for r in payloads}) == 1 and
              all(POINTER_BITS[r["type"]] == tile["element_bits"] for r in payloads))
 
@@ -181,8 +189,8 @@ def physical_block_count(contract):
     if launch["distribution"] == "fixed":
         return str(launch["logical_programs"] // 2)
     grid = "((int64_t)gridX * gridY * gridZ)" if launch.get("logical_grid") == "xyz" else "gridX"
-    half = f"((int64_t){grid} + 1) / 2" if launch["allow_odd_grid"] else "gridX / 2"
-    if launch["distribution"] == "resident_pairs":
+    half = f"((int64_t){grid} + 1) / 2" if launch["allow_odd_grid"] else f"{grid} / 2"
+    if launch["distribution"] in ("resident_pairs", "resident_adjacent"):
         return f"std::min<int64_t>({half}, {launch['resident_stride']})"
     return half
 
@@ -205,7 +213,13 @@ def _bind_roles(contract, constants, signature):
             values[name] = "grid" + role["grid"].upper()
             continue
         index = role["arg"] - 2  # TTAdapter hidden pointers are not public args.
-        _require(index < len(args) and args[index][1] == role["type"],
+        # Triton maps torch.bool to u1; TTAdapter's LoadConverter stores
+        # both i1 spellings as byte i8
+        # (was_bool_to_int8 preserves their logical conversion on AIV). Match
+        # that established storage ABI only; equal-width unrelated dtypes do
+        # not become interchangeable pointer roles.
+        storage_type = "*i8" if index < len(args) and args[index][1] in ("*i1", "*u1") else (args[index][1] if index < len(args) else None)
+        _require(index < len(args) and storage_type == role["type"],
                  "program-split role does not match signature")
         if not role["type"].startswith("*"):
             indices[name] = index
@@ -243,7 +257,7 @@ def emit_runtime_guards(contract, constants, signature, max_physical_blocks):
     guard, launch = contract["guard"], contract["launch"]
     kind = guard["kind"]
     bm, bn, bits = (guard["tile"][k] for k in ("rows", "cols", "element_bits"))
-    if kind == "program_tiles":
+    if kind in ("program_tiles", "program_loop_tiles"):
         stride = launch["resident_stride"]
         names = tuple(f"input_stride_{i}" for i in range(len(guard["roles"]["inputs"])))
         params = ''.join(f", int64_t {name}" for name in names)
@@ -251,6 +265,23 @@ def emit_runtime_guards(contract, constants, signature, max_physical_blocks):
         # rectangles are preserved; the DMA helper checks its actual row length
         # before grouping and otherwise copies each original row independently.
         checks = ' || '.join(f"{name} <= 0 || {name} > {INT32_MAX}LL" for name in names)
+        if kind == "program_loop_tiles":
+            predicate = f'''
+static bool valid_program_loop_tiles(int gridX, int gridY, int gridZ{params}) {{
+  if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return false;
+  int64_t programs = gridX;
+  if (programs > {INT32_MAX}LL / gridY) return false;
+  programs *= gridY;
+  if (programs > {INT32_MAX}LL / gridZ) return false;
+  programs *= gridZ;
+  if (programs % 2 || programs > {INT32_MAX - launch["ordinary_vector_stride"] + 1}LL || {checks}) return false;
+  int64_t pairs = programs / 2;
+  return std::min<int64_t>(pairs, {stride}) <= {max_physical_blocks};
+}}
+'''
+            return _emit_checks(
+                predicate, "valid_program_loop_tiles", names, args, values, indices,
+                "split MIX Program-loop grid/transfer stride violates the runtime contract")
         predicate = f'''
 static bool valid_program_tiles(int gridX, int gridY, int gridZ{params}) {{
   if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return false;

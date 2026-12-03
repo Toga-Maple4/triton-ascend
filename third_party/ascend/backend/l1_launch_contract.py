@@ -31,8 +31,14 @@ def validate_runtime_contract(contract):
     _require(isinstance(contract, dict) and set(contract) == {"launch", "guard"})
     launch, guard = contract["launch"], contract["guard"]
     _require(isinstance(launch, dict) and isinstance(guard, dict))
-    _require(set(guard) == {"kind", "tile", "tile_mode", "roles"})
     kind = guard["kind"]
+    expected_guard = {"kind", "tile", "tile_mode", "roles"}
+    if "input_tiles" in guard:
+        # Per-input geometry is only meaningful for resident-program kinds,
+        # whose selected payloads are enumerated per input role.
+        _require(kind in ("program_tiles", "program_loop_tiles"))
+        expected_guard.add("input_tiles")
+    _require(set(guard) == expected_guard)
     _require(isinstance(kind, str) and kind in REQUIRED_ROLES)
     _require(guard["tile_mode"] in ("full", "partial"))
     tile = guard["tile"]
@@ -41,6 +47,19 @@ def validate_runtime_contract(contract):
     _require(all(type(tile[k]) is int and 0 < tile[k] <= INT32_MAX
                  for k in ("rows", "cols", "element_bits")))
     _require(tile["element_bits"] in POINTER_BITS.values())
+    input_tiles = None
+    if "input_tiles" in guard:
+        input_tiles = guard["input_tiles"]
+        # Nonemptiness is a contract fact, not an indexing convenience:
+        # reject a missing/empty list before any element access.
+        _require(isinstance(input_tiles, list) and input_tiles)
+        _require(tile == input_tiles[0])
+        for entry in input_tiles:
+            _require(isinstance(entry, dict) and
+                     set(entry) == {"rows", "cols", "element_bits"})
+            _require(all(type(entry[k]) is int and 0 < entry[k] <= INT32_MAX
+                           for k in ("rows", "cols", "element_bits")))
+            _require(entry["element_bits"] in POINTER_BITS.values())
     mode = launch.get("distribution")
     extra = {"fixed": {"logical_programs"}, "half_grid": set(),
              "resident_pairs": {"resident_stride"},
@@ -105,9 +124,15 @@ def validate_runtime_contract(contract):
         _require(set(stride) == {"const", "type"} and stride["const"] > 0
                  and stride["const"] % tile["cols"] == 0)
     _require(len(set(pointers)) == len(pointers), "overlapping program-split pointer roles")
+    if input_tiles is not None:
+        _require(len(input_tiles) == len(roles["inputs"]))
     payloads = roles["inputs"] + ([] if kind in ("program_tiles", "program_loop_tiles") else [roles["output"]])
-    _require(len({r["type"] for r in payloads}) == 1 and
-             all(POINTER_BITS[r["type"]] == tile["element_bits"] for r in payloads))
+    if input_tiles is not None:
+        _require(all(POINTER_BITS[r["type"]] == entry["element_bits"]
+                     for r, entry in zip(roles["inputs"], input_tiles)))
+    else:
+        _require(len({r["type"] for r in payloads}) == 1 and
+                 all(POINTER_BITS[r["type"]] == tile["element_bits"] for r in payloads))
 
 
 def _named_roles(roles):

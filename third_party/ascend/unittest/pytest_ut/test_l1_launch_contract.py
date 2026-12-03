@@ -529,6 +529,67 @@ def test_invalid_pointer_role(role):
         validate_runtime_contract(c)
 
 
+def test_per_input_tile_geometry_roundtrip_and_validation():
+    # Heterogeneous selected inputs carry one geometry entry per input role.
+    program = {
+        "launch": {"distribution": "resident_pairs", "allow_odd_grid": True,
+                   "logical_grid": "xyz", "resident_stride": 28},
+        "guard": {
+            "kind": "program_tiles", "tile_mode": "partial",
+            "tile": dict(rows=256, cols=128, element_bits=16),
+            "roles": {"inputs": [arg(2, '*fp16'), arg(5, '*fp32')],
+                      "output": arg(3, '*fp16'),
+                      "input_strides": [const(128), const(2048)]},
+        },
+    }
+    with pytest.raises(RuntimeError):
+        validate_runtime_contract(program)  # payload bits no longer uniform
+    c = deepcopy(program)
+    c['guard']['input_tiles'] = [
+        dict(rows=256, cols=128, element_bits=16),
+        dict(rows=1, cols=2048, element_bits=32)]
+    validate_runtime_contract(c)
+    # The representative tile must remain the first input's geometry.
+    bad = deepcopy(c)
+    bad['guard']['tile'] = dict(rows=1, cols=2048, element_bits=16)
+    with pytest.raises(RuntimeError):
+        validate_runtime_contract(bad)
+    # Per-input entries must match each pointer's element bits.
+    wrong_bits = deepcopy(c)
+    wrong_bits['guard']['input_tiles'][1]['element_bits'] = 16
+    with pytest.raises(RuntimeError):
+        validate_runtime_contract(wrong_bits)
+    # Every input role must have a geometry entry.
+    short = deepcopy(c)
+    short['guard']['input_tiles'] = short['guard']['input_tiles'][:1]
+    with pytest.raises(RuntimeError):
+        validate_runtime_contract(short)
+    # An empty list must be rejected as a contract error, never as an
+    # incidental IndexError from element access.
+    empty = deepcopy(c)
+    empty['guard']['input_tiles'] = []
+    with pytest.raises(RuntimeError, match='invalid runtime program-split contract'):
+        validate_runtime_contract(empty)
+    # Non-list or untyped entries are contract errors too.
+    for bad in (None, 3, ["not-a-dict"]):
+        wrong_type = deepcopy(c)
+        wrong_type['guard']['input_tiles'] = bad
+        with pytest.raises(RuntimeError):
+            validate_runtime_contract(wrong_type)
+    # Preserve length and the representative entry so this reaches the actual
+    # per-entry type check rather than failing earlier for another reason.
+    for entry in (None, 3, "not-a-dict", []):
+        wrong_entry = deepcopy(c)
+        wrong_entry['guard']['input_tiles'][1] = entry
+        with pytest.raises(RuntimeError):
+            validate_runtime_contract(wrong_entry)
+    # Other kinds cannot carry per-input geometry.
+    flat = deepcopy(FLAT_CONTRACT)
+    flat['guard']['input_tiles'] = [dict(rows=1, cols=64, element_bits=16)]
+    with pytest.raises(RuntimeError):
+        validate_runtime_contract(flat)
+
+
 def test_shared_scalar_reordered_roles_unused_arguments_and_constants():
     # Interface-level coverage independent of the compiled workload corpus.
     c = deepcopy(CONTRACT)

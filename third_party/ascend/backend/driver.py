@@ -219,6 +219,10 @@ class NPULauncher(object):
         cst_key = lambda i: self.src.fn.arg_names.index(i) if isinstance(i, str) else i
         signature = {cst_key(key): value for key, value in self.src.signature.items()}
         self.launch = wrap_handle_tensordesc(getattr(mod, "launch"), signature)
+        if getattr(metadata, "l1_dispatch", None) is not None:
+            from .l1_dispatch import L1Dispatch
+            self.launch = L1Dispatch(src, metadata, self.launch,
+                                    wrap_handle_tensordesc(mod.validate_launch, signature), self.compile_only)
 
     def _make_launcher_stub_path(self):
         header_src = generate_npu_header_src()
@@ -228,6 +232,12 @@ class NPULauncher(object):
         signature = {cst_key(key): value for key, value in self.src.signature.items()}
         wrapper_src = make_launcher(constants, signature, self.metadata)
         return make_npu_launcher_stub(header_src, wrapper_src, self.metadata.debug)
+
+    def get_l1_dispatch_descriptor(self, function):
+        if getattr(self.metadata, "l1_dispatch", None) is None:
+            raise RuntimeError("kernel has no dual-artifact dispatch")
+        from .l1_c_dispatch import export
+        return export(self.launch, self.so_launcher_path, function)
 
     def get_launcher_so_path(self):
         return self.so_launcher_path
@@ -1152,6 +1162,11 @@ static void release_npu_tensor_handle(void* handle) {{
         metadata, constants, signature, num_physical_blocks)
 
 
+    l1_dual_c_api = ""
+    if getattr(metadata, "l1_dispatch", None) is not None:
+        from .l1_c_dispatch import emit as emit_dual_dispatch
+        l1_dual_c_api = emit_dual_dispatch(metadata, constants, signature, l1_dev_c_api_guard, ty_to_cpp)
+
     cpp_device_pointer = _CPP_DEVICE_POINTER
     cpp_msprof_extern = _CPP_MSPROF_EXTERN
     cpp_msprof_callback = _CPP_MSPROF_CALLBACK
@@ -1495,6 +1510,8 @@ void triton_launch_kernel(const char* kernelName, cann_func_handle func, cann_st
 {_launch_lambda_post.replace('__KERNEL_LAUNCH_CALL__', cpp_kernel_launch)}
 }} // extern "C"
 
+{l1_dual_c_api}
+
 static void _launch(const char* kernelName, cann_func_handle func, cann_stream stream,
     int gridX, int gridY, int gridZ,
     std::vector<std::vector<int64_t>> &tensorShapes, std::vector<int> &tensorKinds{(', ' + arg_decls) if len(arg_decls) > 0 else ''}) {{
@@ -1530,7 +1547,7 @@ static void _launch(const char* kernelName, cann_func_handle func, cann_stream s
 
 {_CPP_GET_TENSOR_SHAPE}
 
-static PyObject* launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {{
+static PyObject* launch_checked(PyObject* self, PyObject* const* args, Py_ssize_t nargs, bool validateOnly) {{
   int gridX, gridY, gridZ;
   cann_stream stream;
   cann_func_handle function;
@@ -1562,6 +1579,7 @@ static PyObject* launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs)
     return nullptr;
   }}
   {l1_dev_python_guard}
+  if (validateOnly) {{ Py_RETURN_NONE; }}
   if (__MsprofFlagL1) {{
     {
       LINE_CHANGE_CHAR.join(
@@ -1620,8 +1638,16 @@ static PyObject* launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs)
   Py_RETURN_NONE;
 }}
 
+static PyObject* launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {{
+  return launch_checked(self, args, nargs, false);
+}}
+static PyObject* validate_launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {{
+  return launch_checked(self, args, nargs, true);
+}}
+
 static PyMethodDef ModuleMethods[] = {{
   {{"launch", (PyCFunction)launch, METH_FASTCALL, "Entry point for all kernels with this signature"}},
+  {{"validate_launch", (PyCFunction)validate_launch, METH_FASTCALL, "Validate without allocation or device submission"}},
   {{nullptr, nullptr, 0, nullptr}} // sentinel
 }};
 

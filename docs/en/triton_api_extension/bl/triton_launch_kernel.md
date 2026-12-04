@@ -328,3 +328,34 @@ The following environment variables affect the runtime behavior of `triton_launc
 - `kernel_args` deep copy incurs temporary memory overhead of `sum(arg_sizes[i])` bytes
 - `shapes_data` / `shape_dims` / `tensor_kinds` are primarily used for msprof tensor info reporting. Omitting them (passing `nullptr`) does not affect kernel correctness, but tensor information will be absent in the profiler
 - The generated code depends on the CANN runtime version; the launcher stub must be recompiled after upgrading CANN
+
+
+## Launch-dependent New-L1 selection
+
+An L1 artifact may own an ordinary companion. The existing `triton_launch_kernel`
+ABI still launches the handle supplied by its caller; it does not select between
+binaries. For automatic selection, initialize the compiled kernel and obtain
+`compiled.run.get_l1_dispatch_descriptor(compiled.function)`. Keep the returned
+owner alive while the descriptor is in use and until queued submissions complete. It owns both native helper/launcher
+libraries and both compiled variants.
+
+Load `triton_launch_kernel_v2` from `compiled.run.get_launcher_so_path()`. Its
+arguments are the pair descriptor, stream, logical grid, the existing shape/kind/
+public argument arrays, and an output `L1DispatchResultV1`. The ctypes structures
+`Descriptor` and `Result` in `triton.backends.ascend.l1_c_dispatch` define the
+versioned ABI; the generated launcher contains the matching C declarations.
+
+The return status is 0 after invoking the selected existing launcher, 1 for an
+invalid pair descriptor/identity, 2 for an invalid launch domain or public ABI,
+and 3 for an evaluator failure. The result records variant 0 (ordinary) or 1
+(New-L1), reason, score and the SHA-256 identity of the selected binary. Unavailable scores are NaN. Unknown score alone retains L1; a separately
+proved one-tile domain still selects ordinary code. This status covers dispatch, not asynchronous device
+completion: the existing per-variant launcher's error/queue contract still applies.
+
+Both APIs call the same compiled host evaluator and validate the same L1 safety
+domain before selection. A proved maximum of one active work tile per AIV chooses
+ordinary code; otherwise a known score below 40 does. Unknown depth does not filter,
+and equality, larger scores or UNKNOWN retain New-L1. The ordinary launcher receives the logical grid and its
+own resources; the L1 launcher maps that grid using its contract. A safety failure
+is an error, never an ordinary fallback. Graph capture fixes the selected variant;
+a later invocation crossing the policy boundary requires recapture.

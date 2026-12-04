@@ -110,6 +110,8 @@ def _read_program_split_result(path: Path, metadata: dict) -> None:
     for key in list(metadata):
         if key.startswith("l1_program_split_"):
             del metadata[key]
+    if "runtime_dispatch" in result:
+        metadata["l1_program_split_dispatch_request"] = deepcopy(result["runtime_dispatch"])
     metadata["l1_program_split_profitability"] = deepcopy(result["profitability"])
     metadata["l1_program_split_schema"] = SCHEMA_VERSION
     metadata["l1_program_split_kind"] = result["kind"]
@@ -329,7 +331,10 @@ def _with_debug_line(npubin_stage, options):
 
     def stage(src, metadata):
         artifact = npubin_stage(src, metadata)
-        return rewrite_debug_line(artifact, metadata=metadata, options=options)
+        artifact = rewrite_debug_line(artifact, metadata=metadata, options=options)
+        if "l1_dispatch" in metadata:
+            metadata["l1_dispatch"]["l1_binary_sha256"] = hashlib.sha256(artifact).hexdigest()
+        return artifact
 
     return stage
 
@@ -1073,6 +1078,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             # get the ub bits of triton kernel from bisheng for inductor autotune using
             metadata["required_ub_bits"] = int(match.group(1))
 
+        ordinary_metadata = dict(metadata)
         if opt.enable_l1_program_split:
             _read_program_split_result(Path(bin_file + ".program_split.json"), metadata)
 
@@ -1093,7 +1099,23 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                                             "sync_block_lock_layout")
             __get_metadata_attr_by_callback(lib, "_infer_sync_block_lock_init_function", metadata, "lock_init_val")
 
-        return Path(bin_path).read_bytes()
+        binary = Path(bin_path).read_bytes()
+        dispatch_request = metadata.pop("l1_program_split_dispatch_request", None)
+        if dispatch_request is not None:
+            ordinary_path = Path(tmpdir) / dispatch_request["ordinary_binary"]
+            if not ordinary_path.is_file():
+                raise RuntimeError("compiler promised a missing ordinary companion")
+            ordinary_callback = ordinary_path.with_name("libkernel.so")
+            if ordinary_callback.is_file():
+                ordinary_lib = ctypes.CDLL(str(ordinary_callback))
+                for symbol, key in (("_infer_task_type_function", "bs_task_type"),
+                                    ("_infer_workspace_shape_function", "workspace_size"),
+                                    ("_infer_sync_block_lock_num_function", "sync_block_lock_layout"),
+                                    ("_infer_sync_block_lock_init_function", "lock_init_val")):
+                    __get_metadata_attr_by_callback(ordinary_lib, symbol, ordinary_metadata, key)
+            from .l1_dispatch import publish_companion
+            publish_companion(metadata, ordinary_metadata, ordinary_path.read_bytes(), binary)
+        return binary
 
 
 def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
@@ -1574,6 +1596,9 @@ class NPUOptions:
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
         key = "_".join([key, get_cann_version_file_hash()])
+        if self.enable_l1_program_split:
+            # The host policy is part of this compiled pair's cache identity.
+            key += hashlib.sha256(Path(__file__).with_name("l1_score_runtime.h").read_bytes()).hexdigest()
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 

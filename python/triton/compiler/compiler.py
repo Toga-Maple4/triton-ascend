@@ -347,6 +347,15 @@ def compile(src, target=None, options=None, _env_vars=None):
         module = next_module
         if compilation_listener:
             timer.stage_finished(ext)
+    # Backend auxiliary members belong to the same cache-group publication.
+    # Their explicit namespace keeps them out of the primary AsmDict below.
+    for name in metadata.get("auxiliary_artifacts", ()):
+        if not name.startswith("__aux_") or "/" in name:
+            raise RuntimeError("invalid auxiliary artifact name")
+        path = fn_cache_manager.get_file(name)
+        if path is None:
+            raise RuntimeError("missing auxiliary compiler artifact: " + name)
+        metadata_group[name] = path
     # write-back metadata
     metadata_group[metadata_filename] = fn_cache_manager.put(json.dumps(metadata, default=vars), metadata_filename,
                                                              binary=False)
@@ -405,7 +414,7 @@ class CompiledKernel:
 
     def __init__(self, src, metadata_group, hash):
         from collections import namedtuple
-        metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
+        metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json") and not c.startswith("__aux_")))
         metadata = json.loads(metadata_path.read_text())
         # JSON serialization dumps the target as a dict. Restore it to a GPUTarget.
         target = metadata['target']
@@ -418,7 +427,7 @@ class CompiledKernel:
         self.hash = hash
         self.name = self.metadata.name
         # stores the text of each level of IR that was generated during compilation
-        asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
+        asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json") and not c.startswith("__aux_")]
         binary_ext = backend.binary_ext
         self.asm = AsmDict({
             file.suffix[1:]: file.read_bytes() if file.suffix[1:] == binary_ext else file.read_text()

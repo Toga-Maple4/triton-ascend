@@ -148,18 +148,37 @@ def validate_profitability(facts):
     previously cached kernels, including binaries compiled without the filter.
     """
     import math
-    _require(isinstance(facts, dict) and set(facts) == {
-        "version", "threshold", "decision", "reason", "inputs", "compute_score"},
-        "missing or invalid New-L1 profitability facts; rebuild compiler")
+    _require(isinstance(facts, dict), "missing New-L1 profitability facts")
+    version = facts.get("version")
+    required = {"version", "threshold", "decision", "reason", "inputs", "compute_score"}
+    if version == 3:
+        required.add("model")
+    _require(set(facts) - {"candidate"} == required,
+             "missing or invalid New-L1 profitability facts; rebuild compiler")
+    if "candidate" in facts:
+        from .l1_scoring import validate_candidate_score
+        validate_candidate_score(facts["candidate"])
     score = facts["compute_score"]
-    _require(type(facts["version"]) is int and facts["version"] == 2
+    _require(type(version) is int and version in (2, 3)
              and type(facts["threshold"]) is int and facts["threshold"] == 40
              and type(facts["inputs"]) is int and facts["inputs"] >= 0
              and isinstance(facts["reason"], str)
              and (score is None or type(score) in (int, float)
                   and math.isfinite(score) and score >= 0),
              "invalid New-L1 profitability facts")
+    if version == 3:
+        _require(facts["model"] in ("selected_allocation_v2", "programmed_gm_l1_v1"),
+                 "unsupported New-L1 score model")
+        if facts["model"] == "programmed_gm_l1_v1":
+            candidate = facts.get("candidate", {})
+            _require(score is not None and "static_transfer_score" in candidate and
+                     score == candidate["static_transfer_score"],
+                     "static transfer decision lacks exact compiler facts")
     decision = "unknown" if score is None else "filtered" if score < 40 else "passed"
+    if facts["reason"] == "at_most_one_work_tile_per_aiv":
+        from .l1_scoring import static_one_tile
+        _require(static_one_tile(facts.get("candidate", {})), "unproved static one-tile decision")
+        decision = "filtered"
     _require(facts["decision"] == decision, "inconsistent New-L1 profitability decision")
 
 
@@ -167,6 +186,11 @@ def validate_compile_result(result, metadata):
     _require(isinstance(result, dict))
     if type(result.get("schema_version")) is not int or result["schema_version"] != SCHEMA_VERSION:
         raise RuntimeError("unsupported program-split result schema; recompile kernel")
+    if "runtime_dispatch" in result:
+        from .l1_dispatch import validate_descriptor
+        _require(result.get("kind") == SPLIT_KIND, "runtime dispatch without L1 binary")
+        validate_descriptor(result["runtime_dispatch"], result.get("profitability", {}).get("candidate"))
+        result = {k: v for k, v in result.items() if k != "runtime_dispatch"}
     if "profitability" in result:
         validate_profitability(result["profitability"])
         _require(result.get("kind") != SPLIT_KIND or result["profitability"]["decision"] != "filtered",

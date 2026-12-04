@@ -619,7 +619,7 @@ def test_invalid_physical_limit(limit):
 @pytest.mark.parametrize('auto_map', [False, True])
 def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, auto_map):
     path = Path(__file__).resolve().parents[2] / 'backend' / 'driver.py'
-    spec = importlib.util.spec_from_file_location('runtime_split_driver', path)
+    spec = importlib.util.spec_from_file_location('triton.backends.ascend.runtime_split_driver', path)
     driver = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(driver)
     roles = fixture['guard']['roles']
@@ -641,6 +641,13 @@ def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, a
         npu.return_value.get_aivector_core_num.return_value = 64
         npu.return_value.get_aicore_num.return_value = 32
         source = driver.make_launcher({}, signature, meta)
+        meta.l1_dispatch = {'version': 1, 'l1_binary_sha256': 'l1', 'ordinary_binary_sha256': 'ordinary'}
+        meta.l1_program_split_profitability = {'candidate': {'fixture': 1}}
+        dual = driver.make_launcher({}, signature, meta)
+        del meta.l1_dispatch
+        assert 'triton_launch_kernel_v2' in dual
+        assert 'triton_launch_kernel_v2' not in source
+        assert 'if (validateOnly) { Py_RETURN_NONE; }' in dual
         meta.coalesce_factor = 2
         meta.coalesce_axis = 0
         meta.row_coalescing_applied = True
@@ -651,8 +658,8 @@ def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, a
     assert source.count('if (!valid_') >= 2
     # Python guards reference parsed _arg values and return a PyObject* error.
     # They must not be emitted into Maple4's void, scalar-argument helper.
-    helper = source.split('static void _launch(', 1)[1].split('static PyObject* launch(', 1)[0]
-    python_entry = source.split('static PyObject* launch(', 1)[1]
+    helper = source.split('static void _launch(', 1)[1].split('static PyObject* launch_checked(', 1)[0]
+    python_entry = source.split('static PyObject* launch_checked(', 1)[1]
     assert 'if (!valid_' not in helper
     assert 'if (!valid_' in python_entry
     assert python_entry.index('if (!valid_') < python_entry.index('_launch(kernelName')

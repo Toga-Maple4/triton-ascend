@@ -70,6 +70,8 @@ def test_companion_cache_reload_and_distinct_metadata(monkeypatch, tmp_path):
     assert loaded[0][1] == loaded[1][1]
     payload = json.loads(Path(loaded[0][1]['kernel.json']).read_text())
     assert payload['workspace_size'] == 17 and payload['l1_program_split_kind'] == 'ordinary'
+    assert payload['enable_l1_staging'] is False
+    assert payload.get('enable_l1_program_split') is None
     assert 'l1_program_split_runtime_contract' not in payload
     assert 'l1_program_split_profitability' not in payload
     assert 'required_ub_bits' not in payload  # The L1 stdout counter is not an ordinary fact.

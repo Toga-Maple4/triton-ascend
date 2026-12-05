@@ -478,7 +478,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         if _load_val is not None:
             ascend.passes.ttir.set_buffer_count(mod, "LOAD", _load_val)
 
-        if opt.enable_l1_program_split and _supports_l1_program_split(opt.target_arch):
+        if opt.enable_l1_staging and _supports_l1_program_split(opt.target_arch):
             ascend.passes.ttir.add_l1_prefetch_attach_noalias(pm, 0)
 
         if opt.debug:
@@ -879,7 +879,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += [
                 f"--enable-auto-multi-buffer={multi_buffer_value}",
             ]
-        if opt.enable_l1_program_split:
+        if opt.enable_l1_staging:
             _compile_option_list += ["--enable-program-split-mix=true"]
             if opt.l1_program_split_trial_ssbuf_release:
                 _compile_option_list += ["--l1-prefetch-trial-ssbuf-release"]
@@ -1058,7 +1058,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         try:
             ret = subprocess.run(cmd_list, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         except subprocess.CalledProcessError as e:
-            if opt.enable_l1_program_split:
+            if opt.enable_l1_staging:
                 _attach_program_split_failure(e)
             _save_bishengir_side_dumps(
                 linalg, metadata["hash"], cmd_list, e.stdout, e.stderr)
@@ -1079,7 +1079,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             metadata["required_ub_bits"] = int(match.group(1))
 
         ordinary_metadata = dict(metadata)
-        if opt.enable_l1_program_split:
+        if opt.enable_l1_staging:
             _read_program_split_result(Path(bin_file + ".program_split.json"), metadata)
 
         if not Path(bin_path).exists():
@@ -1535,17 +1535,20 @@ class NPUOptions:
 
     # New-L1 options; keep retired requests explicit rather than ignored.
     enable_l1_prefetch: bool = None
-    enable_l1_program_split: bool = False
+    enable_l1_program_split: bool = None
+    enable_l1_staging: bool = False
     # Opt-in hardware-qualification trial; ordinary/default compilation is unchanged.
     l1_program_split_trial_ssbuf_release: bool = False
     l1_pointer_args_noalias: bool = None
 
     def __post_init__(self, arch, rule_mask):
+        if self.enable_l1_program_split is not None:
+            raise ValueError("enable_l1_program_split was renamed to enable_l1_staging; use enable_l1_staging")
         if self.enable_l1_prefetch is not None or os.getenv("TRITON_L1_CACHE_PASS") == "1":
-            raise ValueError("enable_l1_prefetch was removed; use enable_l1_program_split for New-L1")
-        if self.l1_program_split_trial_ssbuf_release and not self.enable_l1_program_split:
-            raise ValueError("l1_program_split_trial_ssbuf_release requires enable_l1_program_split")
-        if self.enable_l1_program_split:
+            raise ValueError("enable_l1_prefetch was removed; use enable_l1_staging for New-L1")
+        if self.l1_program_split_trial_ssbuf_release and not self.enable_l1_staging:
+            raise ValueError("l1_program_split_trial_ssbuf_release requires enable_l1_staging")
+        if self.enable_l1_staging:
             object.__setattr__(self, "l1_pointer_args_noalias", True)
         from triton.backends.ascend import _apply_ascend_patch
 
@@ -1596,7 +1599,7 @@ class NPUOptions:
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
         key = "_".join([key, get_cann_version_file_hash()])
-        if self.enable_l1_program_split:
+        if self.enable_l1_staging:
             # The host policy is part of this compiled pair's cache identity.
             key += hashlib.sha256(Path(__file__).with_name("l1_score_runtime.h").read_bytes()).hexdigest()
         return hashlib.sha256(key.encode("utf-8")).hexdigest()

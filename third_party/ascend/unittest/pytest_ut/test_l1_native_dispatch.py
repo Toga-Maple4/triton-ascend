@@ -101,8 +101,8 @@ def test_native_policy_enters_only_l1_option_identity(monkeypatch):
  # This test isolates policy identity from availability of a toolkit install.
  monkeypatch.setattr(compiler,"get_cann_version_file_hash",lambda:"host-toolkit-fixture")
  NPUOptions=compiler.NPUOptions
- l1=NPUOptions(arch='Ascend950PR_9579',enable_l1_program_split=True)
- ordinary=NPUOptions(arch='Ascend950PR_9579',enable_l1_program_split=False)
+ l1=NPUOptions(arch='Ascend950PR_9579',enable_l1_staging=True)
+ ordinary=NPUOptions(arch='Ascend950PR_9579',enable_l1_staging=False)
  before=(l1.hash(),ordinary.hash());read=Path.read_bytes
  monkeypatch.setattr(Path,'read_bytes',lambda path:read(path)+(b'\n// new host policy\n' if path.name=='l1_score_runtime.h' else b''))
  assert l1.hash()!=before[0]

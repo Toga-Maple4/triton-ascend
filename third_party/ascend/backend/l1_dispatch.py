@@ -84,7 +84,7 @@ def publish_companion(metadata, ordinary_metadata, binary, l1_binary):
         if key.startswith('l1_program_split_') or key in ('l1_dispatch', 'auxiliary_artifacts', 'required_ub_bits'):
             del companion[key]
     companion.update(hash=hashlib.sha256((metadata['hash'] + ':ordinary:' + POLICY).encode()).hexdigest(),
-                     enable_l1_program_split=False, multibuffer=False,
+                     enable_l1_staging=False, multibuffer=False,
                      l1_program_split_kind='ordinary', l1_program_split_reason='runtime_profitability_alternative')
     encoded = json.dumps(companion, default=vars, sort_keys=True).encode()
     cache.put(binary, BINARY)

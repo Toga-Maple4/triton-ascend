@@ -874,3 +874,26 @@ def test_missing_malformed_or_ambiguous_diagnostics_remain_compile_errors(record
     error = subprocess.CalledProcessError(1, ["compiler"], stderr=text.encode())
     _attach_program_split_failure(error)
     assert not hasattr(error, "l1_program_split_filtered")
+
+
+@pytest.mark.parametrize("original", [CONTRACT, STATIC_CONTRACT, STRIDED_CONTRACT,
+                                      FIXED_CONTRACT, FLAT_CONTRACT, JAGGED_CONTRACT])
+def test_adjacent_distribution_preserves_launch_extent_and_guards(original):
+    from triton.backends.ascend.l1_launch_contract import physical_block_count
+    candidate = deepcopy(original)
+    resident = "resident_stride" in candidate["launch"]
+    candidate["launch"]["distribution"] = "resident_adjacent" if resident else "adjacent"
+    validate_runtime_contract(original)  # historical binaries remain readable
+    validate_runtime_contract(candidate)
+    assert physical_block_count(candidate) == physical_block_count(original)
+    roles = original["guard"]["roles"]
+    arguments = [role for value in roles.values()
+                 for role in (value if isinstance(value, list) else [value])
+                 if "arg" in role]
+    signature = {i: "i32" for i in range(max(role["arg"] for role in arguments) - 1)}
+    signature.update({role["arg"] - 2: role["type"] for role in arguments})
+    assert emit_runtime_guards(candidate, {}, signature, 32) == emit_runtime_guards(original, {}, signature, 32)
+    invalid = deepcopy(candidate)
+    invalid["launch"]["distribution"] = "adjacent" if resident else "resident_adjacent"
+    with pytest.raises(RuntimeError):
+        validate_runtime_contract(invalid)

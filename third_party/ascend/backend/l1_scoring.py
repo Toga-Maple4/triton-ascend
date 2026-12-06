@@ -402,7 +402,7 @@ def evaluate_candidate_score(candidate, arguments=None, logical_grid=None):
                           reason='candidate_score_below_threshold' if below else 'candidate_score_at_least_threshold')
         if logical_grid is not None:
             launch = contract['launch']
-            workers = 2 * launch['resident_stride'] if launch['distribution'] == 'resident_pairs' else grid[0]
+            workers = 2 * launch['resident_stride'] if launch['distribution'] in ('resident_pairs', 'resident_adjacent') else grid[0]
             depth = _ceil(tiles, workers)
             # Rectangular schedules distribute row tiles; columns remain with
             # their row owner, so ceil(total/workers) would understate max depth.

@@ -61,32 +61,38 @@ def validate_runtime_contract(contract):
                            for k in ("rows", "cols", "element_bits")))
             _require(entry["element_bits"] in POINTER_BITS.values())
     mode = launch.get("distribution")
+    # Old distribution names retain their historical meaning when loading a
+    # cached binary. New binaries use adjacent ownership for every schedule.
+    loop_fields = {"ordinary_vector_stride", "paired_domains", "ancestor_domain"} if kind == "program_loop_tiles" else set()
     extra = {"fixed": {"logical_programs"}, "half_grid": set(),
              "resident_pairs": {"resident_stride"},
-             "resident_adjacent": {"resident_stride", "ordinary_vector_stride", "paired_domains", "ancestor_domain"}}
+             "adjacent": {"logical_programs"} if kind == "fixed_programs" else set(),
+             "resident_adjacent": {"resident_stride"} | loop_fields}
     _require(isinstance(mode, str) and mode in extra)
     grid_fields = {"logical_grid"} if kind in ("program_tiles", "program_loop_tiles") else set()
     _require(set(launch) == {"distribution", "allow_odd_grid"} | extra[mode] | grid_fields)
     if grid_fields:
         _require(launch["logical_grid"] == "xyz")
     _require(type(launch["allow_odd_grid"]) is bool)
-    if mode == "fixed":
+    if kind == "fixed_programs":
         n = launch["logical_programs"]
         _require(type(n) is int and 0 < n <= INT32_MAX and n % 2 == 0)
     if mode in ("resident_pairs", "resident_adjacent"):
         n = launch["resident_stride"]
         _require(type(n) is int and 0 < n <= INT32_MAX // 2)
-    if mode == "resident_adjacent":
+    if kind == "program_loop_tiles":
         _require(type(launch["paired_domains"]) is bool)
         _require(type(launch["ancestor_domain"]) is bool)
         _require(not (launch["paired_domains"] and launch["ancestor_domain"]))
         _require(type(launch["ordinary_vector_stride"]) is int and
                  launch["ordinary_vector_stride"] == 2 * launch["resident_stride"])
-    # Stage-c compatibility boundary: preserve the existing physical schedules.
-    # This coupling is not intrinsic to schema 2; schedule unification must lift
-    # it together with the backend realization and its runtime premises.
-    expected = "resident_adjacent" if kind == "program_loop_tiles" else "fixed" if kind == "fixed_programs" else "half_grid" if kind in ("tiles_2d", "persistent_tiles") else "resident_pairs"
-    _require(mode == expected and launch["allow_odd_grid"] == (kind in ("flat_tiles", "program_tiles")))
+    historical = ("resident_adjacent" if kind == "program_loop_tiles" else
+                  "fixed" if kind == "fixed_programs" else
+                  "half_grid" if kind in ("tiles_2d", "persistent_tiles") else "resident_pairs")
+    adjacent = ("adjacent" if kind in ("fixed_programs", "tiles_2d", "persistent_tiles")
+                else "resident_adjacent")
+    _require(mode in (historical, adjacent) and
+             launch["allow_odd_grid"] == (kind in ("flat_tiles", "program_tiles")))
     if kind == "persistent_tiles":
         _require(guard["tile_mode"] == "full")
     if kind == "flat_tiles":
@@ -233,9 +239,9 @@ def validate_launch_metadata(metadata, coalesce_factor):
 
 
 def physical_block_count(contract):
-    """Interpret only launch mapping, without consulting the guard kind."""
+    """Calculate physical launch size from the validated launch/guard contract."""
     launch = contract["launch"]
-    if launch["distribution"] == "fixed":
+    if contract["guard"]["kind"] == "fixed_programs":
         return str(launch["logical_programs"] // 2)
     grid = "((int64_t)gridX * gridY * gridZ)" if launch.get("logical_grid") == "xyz" else "gridX"
     half = f"((int64_t){grid} + 1) / 2" if launch["allow_odd_grid"] else f"{grid} / 2"

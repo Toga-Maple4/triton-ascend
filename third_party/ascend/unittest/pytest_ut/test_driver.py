@@ -165,3 +165,22 @@ def test_npu_device_limit_get_aicore_num(monkeypatch):
 
     assert NPUUtils.get_aicore_num(mock_utils) == 8
     assert NPUUtils.get_aivector_core_num(mock_utils) == 16
+
+
+def test_core_property_cache_follows_the_current_device(monkeypatch):
+    import torch
+    from triton.backends.ascend.driver import NPUUtils
+
+    npu = MagicMock()
+    npu.current_device.side_effect = [0, 1, 0]
+    npu.get_device_properties.side_effect = [
+        types.SimpleNamespace(cube_core_num=28, vector_core_num=56),
+        types.SimpleNamespace(cube_core_num=14, vector_core_num=28),
+    ]
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    NPUUtils._device_core.cache_clear()
+    try:
+        assert [NPUUtils.get_device_core(NPUUtils) for _ in range(3)] == [(28, 56), (14, 28), (28, 56)]
+        assert [call.args for call in npu.get_device_properties.call_args_list] == [(0,), (1,)]
+    finally:
+        NPUUtils._device_core.cache_clear()

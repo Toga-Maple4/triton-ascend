@@ -617,7 +617,12 @@ def test_invalid_physical_limit(limit):
 
 @pytest.mark.parametrize('fixture', [CONTRACT, JAGGED_CONTRACT, FLAT_CONTRACT, FIXED_CONTRACT])
 @pytest.mark.parametrize('auto_map', [False, True])
-def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, auto_map):
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, auto_map, adaptive):
+    fixture = deepcopy(fixture)
+    if adaptive:
+        mapping = fixture["launch"]
+        mapping["distribution"] = "resident_adaptive" if "resident_stride" in mapping else "adaptive"
     path = Path(__file__).resolve().parents[2] / 'backend' / 'driver.py'
     spec = importlib.util.spec_from_file_location('triton.backends.ascend.runtime_split_driver', path)
     driver = importlib.util.module_from_spec(spec)
@@ -647,14 +652,23 @@ def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, a
         del meta.l1_dispatch
         assert 'triton_launch_kernel_v2' in dual
         assert 'triton_launch_kernel_v2' not in source
+        assert ('valid_adaptive_mix_capacity(32)' in source) == adaptive
+        assert ('valid_adaptive_mix_capacity(32)' in dual) == adaptive
         assert 'if (validateOnly) { Py_RETURN_NONE; }' in dual
+        for wrapper in (source, dual):
+            preview = wrapper.split('static PyObject* launch_checked(', 1)[1].split('static PyObject* launch(', 1)[0]
+            assert 'valid_adaptive_mix_capacity(' not in preview
+            submission = wrapper.split('static PyObject* launch(', 1)[1].split('static PyObject* validate_launch(', 1)[0]
+            assert ('valid_adaptive_mix_capacity(32)' in submission) == adaptive
+        assert 'validate_submission' not in source
+        assert ('return validate_launch(self, args, nargs);' in dual) == adaptive
         meta.coalesce_factor = 2
         meta.coalesce_axis = 0
         meta.row_coalescing_applied = True
         with pytest.raises(RuntimeError, match='cannot coalesce'):
             driver.make_launcher({}, signature, meta)
     from triton.backends.ascend.l1_launch_contract import physical_block_count
-    assert source.count('uint32_t blockNum = '+physical_block_count(fixture)+';') == 2
+    assert source.count('uint32_t blockNum = '+physical_block_count(fixture, 32)+';') == 2
     assert source.count('if (!valid_') >= 2
     # Python guards reference parsed _arg values and return a PyObject* error.
     # They must not be emitted into Maple4's void, scalar-argument helper.
@@ -897,3 +911,56 @@ def test_adjacent_distribution_preserves_launch_extent_and_guards(original):
     invalid["launch"]["distribution"] = "adjacent" if resident else "resident_adjacent"
     with pytest.raises(RuntimeError):
         validate_runtime_contract(invalid)
+
+@pytest.mark.parametrize("limit", ["２８,５６", "\u200328,56", "28,56\x1c"])
+def test_adaptive_capacity_rejects_nonportable_limits_at_creation(monkeypatch, limit):
+    from triton.backends.ascend.l1_launch_contract import bind_adaptive_capacity
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", limit)
+    with pytest.raises(ValueError, match="ASCII"):
+        bind_adaptive_capacity(28)
+
+
+def test_adaptive_launchers_recheck_the_effective_device(tmp_path, monkeypatch):
+    """One already-generated stub, switched device and runtime resource limit."""
+    import sysconfig
+    from triton.backends.ascend.l1_launch_contract import bind_adaptive_capacity
+    definition, py_gate, c_gate = bind_adaptive_capacity(28)
+    src = tmp_path / "capacity.cpp"
+    src.write_text("""
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <Python.h>
+constexpr int ACL_SUCCESS=0, ACL_DEV_ATTR_CUBE_CORE_NUM=1, ACL_DEV_ATTR_VECTOR_CORE_NUM=2;
+int current_device=0;
+int aclrtGetDevice(int32_t *out) { *out=current_device; return 0; }
+int aclrtGetDeviceInfo(int device,int attr,int64_t *out) {
+  if (device>1) return 1;
+  *out=(device==0 ? 28 : 14) * (attr==ACL_DEV_ATTR_VECTOR_CORE_NUM ? 2 : 1);
+  return 0;
+}
+extern "C" void set_device(int device) { current_device=device; }
+""" + definition + '\nextern "C" PyObject *python_call() {\n' + py_gate +
+        '\nPy_RETURN_TRUE; }\nextern "C" int c_call() { int launched=0; auto submit=[&]() {\n' +
+        c_gate + '\nlaunched=1; }; submit(); return launched; }')
+    library = tmp_path / "capacity.so"
+    subprocess.run(["c++", "-std=c++17", "-shared", "-fPIC", "-I" + sysconfig.get_path("include"),
+                    str(src), "-o", str(library)], check=True)
+    host = ctypes.PyDLL(str(library))
+    host.python_call.restype = ctypes.py_object
+    for device, limit, valid in [(0, None, True), (0, " 28 , 56 ", True),
+                                  (0, "\v28,56\r", True), (0, "２８,５６", False),
+                                  (0, "14,28", False), (1, None, False),
+                                  (2, None, False), (0, "28,99999999999999999999", False),
+                                  (0, None, True)]:
+        host.set_device(device)
+        if limit is None:
+            monkeypatch.delenv("NPU_DEVICE_LIMIT", raising=False)
+        else:
+            monkeypatch.setenv("NPU_DEVICE_LIMIT", limit)
+        assert bool(host.c_call()) == valid
+        if valid:
+            assert host.python_call() is True
+        else:
+            with pytest.raises(ValueError, match="regenerate the launcher"):
+                host.python_call()

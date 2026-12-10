@@ -31,35 +31,43 @@ def contract():
                             "input_strides": [arg(5, "i32"), arg(6, "i32")]}}}
 
 
-def test_program_grid_and_stride_predicate(tmp_path):
+@pytest.mark.parametrize("distribution,stride,device_limit", [
+    ("resident_pairs", 28, 28), ("resident_adaptive", 5, 11), ("resident_adaptive", 11, 5),
+])
+def test_program_grid_and_stride_predicate(tmp_path, distribution, stride, device_limit):
     c = contract()
+    c["launch"].update(distribution=distribution, resident_stride=stride)
     definition, _, _ = contract_module.emit_runtime_guards(
-        c, {}, {0: "*bf16", 1: "*bf16", 2: "*fp32", 3: "i32", 4: "i32"}, 28)
+        c, {}, {0: "*bf16", 1: "*bf16", 2: "*fp32", 3: "i32", 4: "i32"}, device_limit)
     src, shared = tmp_path / "guard.cpp", tmp_path / "guard.so"
     src.write_text('#include <cstdint>\n#include <algorithm>\n' + definition +
                    '\nextern "C" bool valid(int x,int y,int z,int64_t a,int64_t b) {'
                    'return valid_program_tiles(x,y,z,a,b);}\n' +
                    'extern "C" int blocks(int gridX,int gridY,int gridZ) { return ' +
-                   contract_module.physical_block_count(c) + ';}\n')
+                   contract_module.physical_block_count(c, device_limit) + ';}\n')
     subprocess.run(["c++", "-shared", "-fPIC", str(src), "-o", str(shared)], check=True)
     library = ctypes.CDLL(str(shared))
     valid = library.valid
     valid.argtypes = [ctypes.c_int] * 3 + [ctypes.c_int64] * 2
     valid.restype = ctypes.c_bool
-    for grid in ((1, 1, 1), (4, 128, 1), (3, 5, 7), (57, 1, 1)):
-        assert valid(*grid, 128, 131)
-        assert library.blocks(*grid) == min((grid[0] * grid[1] * grid[2] + 1) // 2, 28)
+    for grid in ((1, 1, 1), (1, 2, 2), (5, 1, 1), (3, 2, 1), (4, 128, 1), (3, 5, 7), (57, 1, 1)):
+        programs = grid[0] * grid[1] * grid[2]
+        groups = min((programs + 1) // 2, stride)
+        if distribution == "resident_adaptive" and programs <= min(stride, device_limit):
+            groups = programs
+        assert valid(*grid, 128, 131) == (groups <= device_limit)
+        assert library.blocks(*grid) == groups
     for grid in ((0, 1, 1), (1, -1, 1), (1, 1, 0), (1 << 30, 2, 1),
                  (1 << 30, 1, 2), ((1 << 31) - 1, (1 << 31) - 1, 2)):
         assert not valid(*grid, 128, 128)
     # Source rows retain their exact live width, which may be narrower than
     # the allocated tile. Overlapping readonly source rows also retain their
     # original semantics through the row-wise DMA fallback.
-    assert valid(4, 128, 1, 127, 128)
-    assert valid(4, 128, 1, 1, 3)
-    assert not valid(4, 128, 1, 0, 128)
-    assert not valid(4, 128, 1, 128, -1)
-    assert not valid(4, 128, 1, 128, 1 << 31)
+    assert valid(2, 2, 1, 127, 128)
+    assert valid(2, 2, 1, 1, 3)
+    assert not valid(2, 2, 1, 0, 128)
+    assert not valid(2, 2, 1, 128, -1)
+    assert not valid(2, 2, 1, 128, 1 << 31)
 
 
 def test_stride_roles_use_specialized_abi_and_constants():

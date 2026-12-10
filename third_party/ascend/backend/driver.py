@@ -168,10 +168,14 @@ class NPUUtils(object):
                              f"It should be like '14,28' (cube_core_num,vector_core_num) "
                              f"and it must be a positive number.")
 
-    @functools.lru_cache()
     def get_device_core(self):
         import torch
-        device = torch.npu.current_device()
+        return self._device_core(torch.npu.current_device())
+
+    @staticmethod
+    @functools.lru_cache()
+    def _device_core(device):
+        import torch
         prop = torch.npu.get_device_properties(device)
         cube_core_num, vector_core_num = prop.cube_core_num, prop.vector_core_num
         return cube_core_num, vector_core_num
@@ -221,8 +225,11 @@ class NPULauncher(object):
         self.launch = wrap_handle_tensordesc(getattr(mod, "launch"), signature)
         if getattr(metadata, "l1_dispatch", None) is not None:
             from .l1_dispatch import L1Dispatch
+            # Adaptive dispatch verifies the submitting device before either
+            # variant runs. The standalone shape preview remains usable offline.
+            validate = getattr(mod, "validate_submission", mod.validate_launch)
             self.launch = L1Dispatch(src, metadata, self.launch,
-                                    wrap_handle_tensordesc(mod.validate_launch, signature), self.compile_only)
+                                    wrap_handle_tensordesc(validate, signature), self.compile_only)
 
     def _make_launcher_stub_path(self):
         header_src = generate_npu_header_src()
@@ -1152,15 +1159,33 @@ static void release_npu_tensor_handle(void* handle) {{
     )
     validate_launch_metadata(metadata, coalesce_factor)
     physical_block_count = "gridX * gridY * gridZ"
+    adaptive_placement = False
     if program_split_accepted:
         if program_grid_transforms is not None:
             raise RuntimeError("New-L1 launch contract cannot be combined with program-grid transforms: the original-grid ABI and physical mapping differ")
         launcher_cap_enabled = False
         num_physical_blocks = npu_utils.get_aicore_num()
-        physical_block_count = split_block_count(metadata.l1_program_split_runtime_contract)
+        split_contract = metadata.l1_program_split_runtime_contract
+        adaptive_placement = split_contract["launch"]["distribution"] in ("adaptive", "resident_adaptive")
+        if adaptive_placement:
+            num_physical_blocks = min(num_physical_blocks, npu_utils.get_aivector_core_num() // 2)
+        physical_block_count = split_block_count(split_contract, num_physical_blocks)
     l1_dev_predicate, l1_dev_python_guard, l1_dev_c_api_guard = emit_launch_guards(
         metadata, constants, signature, num_physical_blocks)
-
+    py_binding = ""
+    dispatch_validator = ""
+    dispatch_method = ""
+    if adaptive_placement:
+        from .l1_launch_contract import bind_adaptive_capacity
+        binding, py_binding, c_binding = bind_adaptive_capacity(num_physical_blocks)
+        l1_dev_predicate = binding + l1_dev_predicate
+        l1_dev_c_api_guard = c_binding + l1_dev_c_api_guard
+        if getattr(metadata, "l1_dispatch", None) is not None:
+            dispatch_validator = f"""static PyObject* validate_submission(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {{
+  {py_binding}return validate_launch(self, args, nargs);
+}}
+"""
+            dispatch_method = '  {"validate_submission", (PyCFunction)validate_submission, METH_FASTCALL, "Validate on the submitting device"},\n'
 
     l1_dual_c_api = ""
     if getattr(metadata, "l1_dispatch", None) is not None:
@@ -1639,16 +1664,16 @@ static PyObject* launch_checked(PyObject* self, PyObject* const* args, Py_ssize_
 }}
 
 static PyObject* launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {{
-  return launch_checked(self, args, nargs, false);
+  {py_binding}return launch_checked(self, args, nargs, false);
 }}
 static PyObject* validate_launch(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {{
   return launch_checked(self, args, nargs, true);
 }}
 
-static PyMethodDef ModuleMethods[] = {{
+{dispatch_validator}static PyMethodDef ModuleMethods[] = {{
   {{"launch", (PyCFunction)launch, METH_FASTCALL, "Entry point for all kernels with this signature"}},
   {{"validate_launch", (PyCFunction)validate_launch, METH_FASTCALL, "Validate without allocation or device submission"}},
-  {{nullptr, nullptr, 0, nullptr}} // sentinel
+{dispatch_method}  {{nullptr, nullptr, 0, nullptr}} // sentinel
 }};
 
 static struct PyModuleDef ModuleDef = {{

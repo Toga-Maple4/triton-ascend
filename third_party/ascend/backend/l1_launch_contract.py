@@ -4,6 +4,9 @@ Access/effect completeness and physical feasibility belong to the backend.
 Roles describe only values consumed by these checks; unrelated arguments need
 no roles. This module never selects an alternative kernel or changes its work.
 """
+import os
+
+
 INT32_MAX = (1 << 31) - 1
 INT64_MAX = (1 << 63) - 1
 SCHEMA_VERSION = 2
@@ -61,13 +64,14 @@ def validate_runtime_contract(contract):
                            for k in ("rows", "cols", "element_bits")))
             _require(entry["element_bits"] in POINTER_BITS.values())
     mode = launch.get("distribution")
-    # Old distribution names retain their historical meaning when loading a
-    # cached binary. New binaries use adjacent ownership for every schedule.
+    # Each distribution is bound to code in the accepted binary.
     loop_fields = {"ordinary_vector_stride", "paired_domains", "ancestor_domain"} if kind == "program_loop_tiles" else set()
     extra = {"fixed": {"logical_programs"}, "half_grid": set(),
              "resident_pairs": {"resident_stride"},
              "adjacent": {"logical_programs"} if kind == "fixed_programs" else set(),
              "resident_adjacent": {"resident_stride"} | loop_fields}
+    extra["adaptive"] = extra["adjacent"]
+    extra["resident_adaptive"] = extra["resident_adjacent"]
     _require(isinstance(mode, str) and mode in extra)
     grid_fields = {"logical_grid"} if kind in ("program_tiles", "program_loop_tiles") else set()
     _require(set(launch) == {"distribution", "allow_odd_grid"} | extra[mode] | grid_fields)
@@ -77,7 +81,7 @@ def validate_runtime_contract(contract):
     if kind == "fixed_programs":
         n = launch["logical_programs"]
         _require(type(n) is int and 0 < n <= INT32_MAX and n % 2 == 0)
-    if mode in ("resident_pairs", "resident_adjacent"):
+    if mode in ("resident_pairs", "resident_adjacent", "resident_adaptive"):
         n = launch["resident_stride"]
         _require(type(n) is int and 0 < n <= INT32_MAX // 2)
     if kind == "program_loop_tiles":
@@ -91,7 +95,8 @@ def validate_runtime_contract(contract):
                   "half_grid" if kind in ("tiles_2d", "persistent_tiles") else "resident_pairs")
     adjacent = ("adjacent" if kind in ("fixed_programs", "tiles_2d", "persistent_tiles")
                 else "resident_adjacent")
-    _require(mode in (historical, adjacent) and
+    adaptive = "adaptive" if adjacent == "adjacent" else "resident_adaptive"
+    _require(mode in (historical, adjacent, adaptive) and
              launch["allow_odd_grid"] == (kind in ("flat_tiles", "program_tiles")))
     if kind == "persistent_tiles":
         _require(guard["tile_mode"] == "full")
@@ -238,16 +243,80 @@ def validate_launch_metadata(metadata, coalesce_factor):
     validate_runtime_contract(contract)
 
 
-def physical_block_count(contract):
-    """Calculate physical launch size from the validated launch/guard contract."""
+def bind_adaptive_capacity(expected):
+    """Verify the host stub's capacity on the submitting thread before dispatch."""
+    _require(type(expected) is int and 0 < expected <= INT32_MAX, "invalid physical MIX core limit")
+    # The regular device-property reader has already validated the counts.
+    # Standalone C consumers have no Python Unicode normalization at submission.
+    limit = os.environ.get("NPU_DEVICE_LIMIT")
+    if limit is not None and not all(c in "0123456789, \t\n\v\f\r" for c in limit):
+        raise ValueError("adaptive launchers require ASCII digits and whitespace in NPU_DEVICE_LIMIT")
+    definition = r"""
+static bool valid_adaptive_mix_capacity(int expected) {
+  int32_t device;
+  if (aclrtGetDevice(&device) != ACL_SUCCESS) return false;
+  // Hardware properties are immutable per device. NPU_DEVICE_LIMIT is process
+  // state and must be read on every submission, including exported C calls.
+  static thread_local int32_t last_device = -1;
+  static thread_local int64_t cubes = 0, vectors = 0;
+  if (last_device != device) {
+    int64_t c, v;
+    if (aclrtGetDeviceInfo(device, ACL_DEV_ATTR_CUBE_CORE_NUM, &c) != ACL_SUCCESS ||
+        aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &v) != ACL_SUCCESS ||
+        c <= 0 || v <= 0 || c > INT32_MAX || v > INT32_MAX) return false;
+    cubes = c;
+    vectors = v;
+    last_device = device;
+  }
+  const char *limits = std::getenv("NPU_DEVICE_LIMIT");
+  if (!limits) return std::min(cubes, vectors / 2) == expected;
+  auto spaces = [&] {
+    while (*limits == ' ' || (*limits >= '\t' && *limits <= '\r')) ++limits;
+  };
+  auto count = [&](int64_t maximum) -> int64_t {
+    if (*limits < '0' || *limits > '9') return 0;
+    char *end;
+    unsigned long value = std::strtoul(limits, &end, 10);
+    limits = end;
+    return value <= static_cast<unsigned long>(maximum) ? value : 0;
+  };
+  spaces();
+  int64_t c = count(cubes);
+  while (*limits == ' ') ++limits;
+  if (!c || *limits != ',') return false;
+  ++limits;
+  while (*limits == ' ') ++limits;
+  int64_t v = count(vectors);
+  spaces();
+  return v && !*limits && c * vectors == v * cubes && std::min(c, v / 2) == expected;
+}
+"""
+    message = "New-L1 launcher capacity differs from the effective device limit; regenerate the launcher for this device and NPU_DEVICE_LIMIT"
+    check = f"if (!valid_adaptive_mix_capacity({expected}))"
+    return (definition, f'{check} {{ PyErr_SetString(PyExc_ValueError, "{message}"); return NULL; }}\n',
+            f'{check} {{ fprintf(stderr, "Error: {message}\\n"); return; }}\n')
+
+
+def physical_block_count(contract, max_physical_blocks=None):
+    """C++ expression shared by the Python and exported C launch paths."""
     launch = contract["launch"]
+    mode = launch["distribution"]
     if contract["guard"]["kind"] == "fixed_programs":
-        return str(launch["logical_programs"] // 2)
-    grid = "((int64_t)gridX * gridY * gridZ)" if launch.get("logical_grid") == "xyz" else "gridX"
-    half = f"((int64_t){grid} + 1) / 2" if launch["allow_odd_grid"] else f"{grid} / 2"
-    if launch["distribution"] in ("resident_pairs", "resident_adjacent"):
-        return f"std::min<int64_t>({half}, {launch['resident_stride']})"
-    return half
+        grid = str(launch["logical_programs"])
+        adjacent = str(launch["logical_programs"] // 2)
+    else:
+        grid = "((int64_t)gridX * gridY * gridZ)" if launch.get("logical_grid") == "xyz" else "gridX"
+        adjacent = f"((int64_t){grid} + 1) / 2" if launch["allow_odd_grid"] else f"{grid} / 2"
+        if "resident_stride" in launch:
+            adjacent = f"std::min<int64_t>({adjacent}, {launch['resident_stride']})"
+    if mode in ("adaptive", "resident_adaptive"):
+        _require(type(max_physical_blocks) is int and 0 < max_physical_blocks <= INT32_MAX,
+                 "invalid physical MIX core limit")
+        spread_limit = min(max_physical_blocks, launch.get("resident_stride", max_physical_blocks))
+        # In the emitted kernel BLOCKDIM == logical programs selects sub0-only
+        # payloads. The usual adjacent launch guard still bounds the other arm.
+        return f"({grid} <= {spread_limit} ? {grid} : {adjacent})"
+    return adjacent
 
 
 def _bind_roles(contract, constants, signature):

@@ -359,3 +359,12 @@ and equality, larger scores or UNKNOWN retain New-L1. The ordinary launcher rece
 own resources; the L1 launcher maps that grid using its contract. A safety failure
 is an error, never an ordinary fallback. Graph capture fixes the selected variant;
 a later invocation crossing the policy boundary requires recapture.
+
+
+An adaptive New-L1 host launcher binds its physical group limit when generated.
+Both Python and exported C verify the effective limit on the submitting device
+before dispatch. The offline Python shape preview uses the bound limit without
+querying a device. Recreate the launcher and any paired dispatch descriptor when
+moving to a device or `NPU_DEVICE_LIMIT` with a different effective group count.
+For adaptive launches, use ASCII digits in `NPU_DEVICE_LIMIT` (for example,
+`14,28`). ASCII whitespace may surround the value, and spaces may surround the comma.

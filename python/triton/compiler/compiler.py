@@ -413,8 +413,14 @@ def _raise_error(err, *args, **kwargs):
 class CompiledKernel:
 
     def __init__(self, src, metadata_group, hash):
+        primary_files = {name: path for name, path in metadata_group.items() if not name.startswith("__aux_")}
+        self._init_primary(src, primary_files, hash)
+        # Load hooks receive the complete cache group, including any companion.
+        self.metadata_group = metadata_group
+
+    def _init_primary(self, src, metadata_group, hash):
         from collections import namedtuple
-        metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json") and not c.startswith("__aux_")))
+        metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
         metadata = json.loads(metadata_path.read_text())
         # JSON serialization dumps the target as a dict. Restore it to a GPUTarget.
         target = metadata['target']
@@ -427,7 +433,7 @@ class CompiledKernel:
         self.hash = hash
         self.name = self.metadata.name
         # stores the text of each level of IR that was generated during compilation
-        asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json") and not c.startswith("__aux_")]
+        asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
         binary_ext = backend.binary_ext
         self.asm = AsmDict({
             file.suffix[1:]: file.read_bytes() if file.suffix[1:] == binary_ext else file.read_text()

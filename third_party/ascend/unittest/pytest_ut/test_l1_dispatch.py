@@ -119,7 +119,12 @@ def test_submission_choice_is_local_and_precedes_variant_allocation(monkeypatch)
     assert len([x for x in calls if isinstance(x,tuple)]) == 3
 
 
-def test_primary_asm_and_metadata_ignore_auxiliary_namespace(monkeypatch, tmp_path):
+@pytest.mark.parametrize('members', [
+    ('kernel.json', 'kernel.npubin'),
+    ('__aux_ordinary.json', '__aux_ordinary.npubin', 'kernel.json', 'kernel.npubin'),
+    ('kernel.json', 'kernel.npubin', '__aux_ordinary.json', '__aux_ordinary.npubin'),
+], ids=['ordinary', 'companion-first', 'companion-last'])
+def test_primary_asm_and_metadata_ignore_auxiliary_namespace(monkeypatch, tmp_path, members):
     # Exercise real CompiledKernel construction without loading device handles.
     from triton.compiler import compiler
     from triton.backends.compiler import GPUTarget
@@ -130,9 +135,12 @@ def test_primary_asm_and_metadata_ignore_auxiliary_namespace(monkeypatch, tmp_pa
     files = {'__aux_ordinary.json': b'{"wrong":true}', '__aux_ordinary.npubin': b'ordinary',
              'kernel.json': json.dumps(metadata).encode(), 'kernel.npubin': b'l1'}
     group = {}
-    for name, data in files.items():
-        path = tmp_path / name; path.write_bytes(data); group[name] = str(path)
+    for name in members:
+        path = tmp_path / name
+        path.write_bytes(files[name])
+        group[name] = str(path)
     kernel = compiler.CompiledKernel(SimpleNamespace(), group, 'primary')
     assert kernel.kernel == b'l1' and kernel.metadata.hash == 'primary'
     assert kernel.asm == {'npubin':b'l1'}
+    assert kernel.metadata_group is group
     assert kernel.module is None and kernel.function is None

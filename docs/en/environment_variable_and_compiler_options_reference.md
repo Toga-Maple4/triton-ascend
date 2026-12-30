@@ -95,6 +95,7 @@ The following table describes the options.
 
 | Category | Compiler Option | Default/Values | Function Description | Setting Description |
 |----------|-----------------|----------------|----------------------|--------------------|
+| **L1 staging** | `enable_l1_staging` | `False` (default), `True` | On the Ascend 950 normal path, allows selected input loads to use L1 staging after ordinary multi-buffer capacity failure. The caller promises the kernel pointer arguments do not alias. The backend may return an ordinary executable. | `triton.Config` or launch meta-parameter |
 | **General pipeline** | `multibuffer` | `True` (default), `False` | Enables or disables ping-pong/double-buffer pipelines. Enabled by default. | `triton.Config` or launch meta-parameter |
 | **CV fusion** | `enable_auto_bind_sub_block` | `None`, `True`, `False` | Enables or disables automatic sub-block binding. | `triton.Config` or launch meta-parameter |
 | **CV fusion** | `enable_hivm_auto_cv_balance` | `None`, `True`, `False` | Enables or disables automatic CV balance. | `triton.Config` or autotune parameter |
@@ -112,3 +113,31 @@ The following table describes the options.
 | **Compiler pass** | `enable_linearize` | Version-dependent | Enables or disables the linearization pass. | `triton.Config` or launch meta-parameter |
 | **CV fusion/layout** | `enable_nd2nz_on_vector` | Default `False` | Enables or disables ND-to-NZ layout transformation on the Vector path. | `triton.Config` or launch meta-parameter |
 | **Large-grid optimization** | `auto_blockify_size` | Default `1` | Enables or disables AutoBlockify pass. Ignored when `TRITON_ALL_BLOCKS_PARALLEL` is not set. | launch meta-parameter or `triton.Config` |
+
+### Exporting a JIT kernel with L1 staging
+
+An accepted program-split binary requires its per-kernel launcher. Obtain it
+from `compiled.run.get_launcher_so_path()` after initializing the JIT kernel.
+The launcher checks the logical grid, specialized argument roles and effective
+MIX capacity before submitting the compiled handle. Generic AOT stubs cannot
+embed this guard. An ordinary result from `enable_l1_staging=True` uses the
+ordinary export path.
+
+For a kernel with an ordinary companion, obtain
+`compiled.run.get_l1_dispatch_descriptor(compiled.function)` and keep the
+descriptor alive until queued submissions complete. Call
+`triton_launch_kernel_v2` in the per-kernel launcher with the descriptor,
+stream, logical grid, profiling shape and kind arrays, public argument
+addresses and sizes, and a result pointer. The ctypes declarations are
+`Descriptor` and `Result` in `triton.backends.ascend.l1_c_dispatch`.
+The single-handle `triton_launch_kernel` entry submits its supplied variant.
+
+The versioned entry returns 0 after invoking the selected launcher, 1 for an
+invalid descriptor, 2 for an invalid public ABI or launch domain, and 3 for a
+score evaluation error. A successful result records the selected variant
+(0 for ordinary, 1 for L1), reason, score and binary SHA-256. A proved maximum
+of one active work tile per AIV or a known score below 40 selects ordinary
+code. Equality and unknown scores retain L1 unless the one-tile rule applies.
+A graph capture fixes its selection. Recapture when a later launch crosses the
+selection boundary, and regenerate an adaptive launcher if the effective MIX
+capacity changes.

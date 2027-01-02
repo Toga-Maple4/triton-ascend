@@ -17,7 +17,6 @@ from triton.backends.ascend.l1_launch_contract import (
     validate_compile_result,
     emit_runtime_guards,
     validate_launch_metadata,
-    emit_launch_guards,
 )
 from l1_contract_fixtures import (
     CONTRACT,
@@ -548,7 +547,7 @@ def test_per_input_tile_geometry_roundtrip_and_validation():
     # Heterogeneous selected inputs carry one geometry entry per input role.
     program = {
         "launch":
-        {"distribution": "resident_pairs", "allow_odd_grid": True, "logical_grid": "xyz", "resident_stride": 28},
+        {"distribution": "resident_adaptive", "allow_odd_grid": True, "logical_grid": "xyz", "resident_stride": 28},
         "guard": {
             "kind": "program_tiles",
             "tile_mode": "partial",
@@ -583,7 +582,7 @@ def test_per_input_tile_geometry_roundtrip_and_validation():
     # incidental IndexError from element access.
     empty = deepcopy(c)
     empty['guard']['input_tiles'] = []
-    with pytest.raises(RuntimeError, match='invalid runtime program-split contract'):
+    with pytest.raises(RuntimeError, match='input_tiles must be a nonempty list'):
         validate_runtime_contract(empty)
     # Non-list or untyped entries are contract errors too.
     for bad in (None, 3, ["not-a-dict"]):
@@ -631,12 +630,8 @@ def test_invalid_physical_limit(limit):
 
 @pytest.mark.parametrize('fixture', [CONTRACT, JAGGED_CONTRACT, FLAT_CONTRACT, FIXED_CONTRACT])
 @pytest.mark.parametrize('auto_map', [False, True])
-@pytest.mark.parametrize('adaptive', [False, True])
-def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, auto_map, adaptive):
+def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, auto_map):
     fixture = deepcopy(fixture)
-    if adaptive:
-        mapping = fixture["launch"]
-        mapping["distribution"] = "resident_adaptive" if "resident_stride" in mapping else "adaptive"
     from triton.backends.ascend import launcher
     from triton.backends.ascend.l1_launch_contract import export_guard_source
     roles = fixture['guard']['roles']
@@ -657,9 +652,10 @@ def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, a
     assert spec.l1_capacity == 32
     assert spec.physical_blocks == min(32, fixture["launch"].get("resident_stride", 32))
     assert spec.flags & launcher.L1_PAIRS and not spec.flags & launcher.AUTO_MAP
-    assert bool(spec.flags & launcher.L1_ADAPTIVE) == adaptive
-    source = export_guard_source(meta, {}, signature, spec.l1_capacity)
-    assert ('valid_adaptive_mix_capacity(32)' in source) == adaptive
+    assert spec.flags & launcher.L1_ADAPTIVE
+    assert spec.l1_contract is fixture and "l1_contract" not in spec.as_dict()
+    source = export_guard_source(meta, {}, signature, spec.l1_capacity, validated_contract=spec.l1_contract)
+    assert 'valid_adaptive_mix_capacity(32)' in source
     assert 'triton_launch_kernel_v2' not in source
     meta.l1_dispatch = {'version': 1, 'l1_binary_sha256': 'l1', 'ordinary_binary_sha256': 'ordinary'}
     meta.l1_program_split_profitability = {'candidate': {'fixture': 1}}
@@ -672,7 +668,7 @@ def test_generated_driver_preserves_logical_grid_and_physical_mapping(fixture, a
         launcher.make_launch_spec(meta, npu)
 
 
-def test_fixed_grid_and_ordinary_guards(tmp_path):
+def test_fixed_grid_guard(tmp_path):
     definition, _, _ = emit_runtime_guards(FIXED_CONTRACT, {}, {0: '*fp32', 1: '*fp32'}, 32)
     src = tmp_path / 'fixed.cpp'
     src.write_text(definition +
@@ -684,7 +680,6 @@ def test_fixed_grid_and_ordinary_guards(tmp_path):
     assert check(4, 1, 1)
     assert not check(2, 1, 1)
     assert not check(4, 2, 1)
-    assert emit_launch_guards(SimpleNamespace(), {}, {}, 32) == ('', '', '')
 
 
 @pytest.mark.parametrize("specialized", [False, True])
@@ -697,7 +692,7 @@ def test_three_input_reordered_constant_rows_launchers(tmp_path, specialized, ti
     """
     import sysconfig
     contract = {
-        'launch': {'distribution': 'half_grid', 'allow_odd_grid': False}, 'guard': {
+        'launch': {'distribution': 'adaptive', 'allow_odd_grid': False}, 'guard': {
             'kind': 'tiles_2d', 'tile_mode': tile_mode, 'tile': {'rows': 16, 'cols': 1344, 'element_bits': 16}, 'roles':
             {
                 'inputs': [arg(3, '*fp16'), arg(4, '*fp16'), arg(5, '*fp16')], 'output': arg(2, '*fp16'), 'rows':
@@ -737,7 +732,7 @@ def test_three_input_reordered_constant_rows_launchers(tmp_path, specialized, ti
     assert f'80, {stride_name}, {stride_name}' in python_guard
     assert 'memcpy(&split_cols, kernel_args[4]' in c_guard
     assert 'memcpy(&split_stride, kernel_args[4]' in c_guard
-    assert 'int32_t split_rows = 80;' in c_guard
+    assert 'valid_runtime_program_split(gridX, gridY, gridZ, 80, split_cols, split_stride)' in c_guard
     assert 'num_args != 8' in c_guard
     assert all(f'kernel_args[{i}]' not in c_guard for i in (0, 1, 2, 3, 5, 6, 7))
 
@@ -788,7 +783,8 @@ def test_three_input_reordered_constant_rows_launchers(tmp_path, specialized, ti
     meta = SimpleNamespace(coalesce_factor=1, l1_program_split_schema=SCHEMA_VERSION,
                            l1_program_split_kind="split_mix_half_grid", l1_program_split_runtime_contract=contract)
     wrapper = export_guard_source(meta, {(i, ) for i in constants}, signature, 32)
-    assert python_guard in wrapper and c_guard.replace("return;", "return false;") in wrapper
+    assert python_guard in wrapper
+    assert 'valid_runtime_program_split(gridX, gridY, gridZ, 80, split_cols, split_stride)' in wrapper
     assert f"read_i32(args[{9 + names.index('stride')}], {stride_name})" in wrapper
 
 
@@ -872,27 +868,36 @@ def test_missing_malformed_or_ambiguous_diagnostics_remain_compile_errors(record
     assert not hasattr(error, "l1_program_split_filtered")
 
 
-@pytest.mark.parametrize("original",
-                         [CONTRACT, STATIC_CONTRACT, STRIDED_CONTRACT, FIXED_CONTRACT, FLAT_CONTRACT, JAGGED_CONTRACT])
-def test_adjacent_distribution_preserves_launch_extent_and_guards(original):
-    from triton.backends.ascend.l1_launch_contract import physical_block_count
-    candidate = deepcopy(original)
-    resident = "resident_stride" in candidate["launch"]
-    candidate["launch"]["distribution"] = "resident_adjacent" if resident else "adjacent"
-    validate_runtime_contract(original)  # historical binaries remain readable
-    validate_runtime_contract(candidate)
-    assert physical_block_count(candidate) == physical_block_count(original)
-    roles = original["guard"]["roles"]
-    arguments = [
-        role for value in roles.values() for role in (value if isinstance(value, list) else [value]) if "arg" in role
-    ]
-    signature = {i: "i32" for i in range(max(role["arg"] for role in arguments) - 1)}
-    signature.update({role["arg"] - 2: role["type"] for role in arguments})
-    assert emit_runtime_guards(candidate, {}, signature, 32) == emit_runtime_guards(original, {}, signature, 32)
-    invalid = deepcopy(candidate)
-    invalid["launch"]["distribution"] = "adjacent" if resident else "resident_adjacent"
-    with pytest.raises(RuntimeError):
-        validate_runtime_contract(invalid)
+@pytest.mark.parametrize("distribution,fixture", [
+    ("fixed", FIXED_CONTRACT),
+    ("half_grid", CONTRACT),
+    ("adjacent", CONTRACT),
+    ("resident_pairs", FLAT_CONTRACT),
+    ("resident_adjacent", JAGGED_CONTRACT),
+])
+def test_obsolete_distribution_rejected_before_guard_generation(distribution, fixture):
+    contract = deepcopy(fixture)
+    contract["launch"]["distribution"] = distribution
+    meta = SimpleNamespace(l1_program_split_kind="split_mix_half_grid",
+                           l1_program_split_schema=SCHEMA_VERSION,
+                           l1_program_split_runtime_contract=contract)
+    from triton.backends.ascend.l1_launch_contract import export_guard_source
+    for validate in (lambda: validate_launch_metadata(meta, 1),
+                     lambda: export_guard_source(meta, {}, {}, 32)):
+        with pytest.raises(RuntimeError, match="obsolete L1 staging distribution.*rebuild"):
+            validate()
+
+
+@pytest.mark.parametrize("change,reason", [
+    (lambda c: c["guard"].pop("kind"), "missing L1 staging guard kind"),
+    (lambda c: c["launch"].update(distribution="resident_adaptive"), "requires distribution adaptive"),
+    (lambda c: c["launch"].pop("logical_programs"), "invalid launch fields"),
+])
+def test_invalid_fixed_contract_reports_its_constraint(change, reason):
+    c = deepcopy(FIXED_CONTRACT)
+    change(c)
+    with pytest.raises(RuntimeError, match=reason):
+        validate_runtime_contract(c)
 
 
 @pytest.mark.parametrize("limit", ["２８,５６", "\u200328,56", "28,56\x1c"])
@@ -972,6 +977,19 @@ def test_guarded_export_calls_the_fixed_native_runtime(tmp_path, monkeypatch):
 
     backend = Path(launcher.__file__).with_name("launcher_src")
     options = ["c++", "-shared", "-fPIC", "-std=c++17", "-I" + sysconfig.get_path("include"), "-I" + str(backend)]
+    options.append("-I" + str(tmp_path))
+    acl = tmp_path / "acl" / "acl.h"
+    acl.parent.mkdir()
+    acl.write_text("""
+#include <cstdint>
+constexpr int ACL_SUCCESS = 0, ACL_DEV_ATTR_CUBE_CORE_NUM = 1, ACL_DEV_ATTR_VECTOR_CORE_NUM = 2;
+inline int aclrtGetDevice(int32_t *device) { *device = 0; return ACL_SUCCESS; }
+inline int aclrtGetDeviceInfo(int, int attr, int64_t *value) {
+  *value = attr == ACL_DEV_ATTR_CUBE_CORE_NUM ? 2 : 4;
+  return ACL_SUCCESS;
+}
+""")
+    monkeypatch.delenv("NPU_DEVICE_LIMIT", raising=False)
     runtime = tmp_path / "runtime.so"
     (tmp_path / "probe.cpp").write_text(r"""
 #include <Python.h>
@@ -1010,12 +1028,13 @@ extern "C" PyObject *triton_npu_python_launcher_v1(const TritonNpuLaunchPlan *) 
     meta = SimpleNamespace(l1_program_split_kind="split_mix_half_grid", l1_program_split_schema=SCHEMA_VERSION,
                            l1_program_split_runtime_contract=FIXED_CONTRACT)
     signature = {0: "*fp32", 1: "*fp32"}
-    spec = launcher.LaunchSpec(launcher.L1_PAIRS, 0, 0, 0, 0, 1, 32, 1, -1, 1, 0, 0, l1_capacity=32)
+    flags = launcher.L1_PAIRS | launcher.L1_ADAPTIVE
+    spec = launcher.LaunchSpec(flags, 0, 0, 0, 0, 1, 2, 1, -1, 1, 0, 0, l1_capacity=2)
     types = launcher.argument_types(signature)
     with pytest.raises(RuntimeError, match="requires the L1 staging launch contract"):
         launcher.export_launcher(spec, types, str(runtime))
     libpath = launcher.export_launcher(spec, types, str(runtime),
-                                       l1_source=export_guard_source(meta, {}, signature, 32))
+                                       l1_source=export_guard_source(meta, {}, signature, 2))
     module_spec = importlib.util.spec_from_file_location("__triton_launcher", libpath)
     module = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(module)

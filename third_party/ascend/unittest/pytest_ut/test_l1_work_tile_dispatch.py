@@ -2,7 +2,8 @@
 import copy
 import importlib
 import pytest
-from test_l1_scoring import candidate, PACKAGE
+from l1_reference_score import PACKAGE, evaluate_candidate_score
+from test_l1_scoring import candidate
 
 native = importlib.import_module(PACKAGE + '.l1_native_score')
 dispatch = importlib.import_module(PACKAGE + '.l1_dispatch')
@@ -28,7 +29,7 @@ def domain(kind):
     launch.pop('logical_grid')
     launch['allow_odd_grid'] = False
     if kind in ('tiles_2d', 'persistent_tiles'):
-        launch['distribution'] = 'half_grid'
+        launch['distribution'] = 'adaptive'
         launch.pop('resident_stride')
     if kind == 'tiles_2d':
         roles.update(rows={'arg': 4, 'type': 'i32'}, cols={'arg': 5, 'type': 'i32'},
@@ -43,7 +44,7 @@ def domain(kind):
                      row_tasks={'arg': 5, 'type': 'i32'}, stride={'const': 2048, 'type': 'i32'})
     elif kind == 'fixed_programs':
         launch.clear()
-        launch.update(distribution='fixed', allow_odd_grid=False, logical_programs=8)
+        launch.update(distribution='adaptive', allow_odd_grid=False, logical_programs=8)
         g['fixed_work_domain'] = dict(persistent_steps=99, row_tasks=8, stride=2048)
     elif kind == 'metadata_bounded_tiles':
         roles.update(input_stride={'const': 2048, 'type': 'i32'}, stride={'const': 2048, 'type': 'i32'},
@@ -85,6 +86,30 @@ def test_persistent_counts_active_work_not_padded_steps(steps, rows, stride, ord
     c['geometry']['contract']['guard']['roles']['stride']['const'] = stride
     result = native.prepare(c).select({4: steps, 5: rows}, [8])
     assert (result['variant'] == 'ordinary') == ordinary
+
+
+@pytest.mark.parametrize('kind,arguments,grid,work,reason', [
+    ('flat_tiles', {4: 128 * 2048}, [128], 320, 'candidate_score_at_least_threshold'),
+    ('flat_tiles', {4: 128 * 2048}, [128], 319, 'candidate_score_below_threshold'),
+    ('flat_tiles', {4: 56 * 2048}, [56], 320, ONE),
+    ('flat_tiles', {}, [128], 320, 'missing_integer_launch_argument'),
+    ('tiles_2d', {4: 128, 5: 2048}, [8], 2560, 'candidate_score_at_least_threshold'),
+    ('tiles_2d', {4: 128, 5: 2048}, [8], 2559, 'candidate_score_below_threshold'),
+    ('tiles_2d', {4: 64, 5: 2048}, [8], 2560, ONE),
+    ('tiles_2d', {4: 128}, [8], 2560, 'missing_integer_launch_argument'),
+])
+def test_partition_decision_matches_reference(kind, arguments, grid, work, reason):
+    c = domain(kind)
+    c.update(geometry_reason='launch_partition', work=work, reduction_score=work * 1024 / c['allocated_bytes'])
+    expected = evaluate_candidate_score(c, arguments, grid)
+    native_result = native.prepare(c).select(arguments, grid)
+    assert native_result['reason'] == reason
+    one_tile = expected['one_tile_decision'] == 'filtered'
+    assert (native_result['variant'] == 'ordinary') == (one_tile or expected['decision'] == 'filtered')
+    if one_tile:
+        assert native_result['score'] is None
+    else:
+        assert native_result['score'] == pytest.approx(expected['transfer_score'])
 
 
 def test_fixed_domain_proved_from_retained_facts():
@@ -136,7 +161,7 @@ def test_program_loop_trip_domain_is_not_inferred_from_grid():
     g = c['geometry']
     g.pop('inputs')
     g['kind'] = g['contract']['guard']['kind'] = 'program_loop_tiles'
-    g['contract']['launch'].update(distribution='resident_adjacent', allow_odd_grid=False, ordinary_vector_stride=56,
+    g['contract']['launch'].update(distribution='resident_adaptive', allow_odd_grid=False, ordinary_vector_stride=56,
                                    paired_domains=False, ancestor_domain=False)
     c['geometry_reason'] = 'unsupported_payload_domain'
     assert not dispatch.needs_companion(c)

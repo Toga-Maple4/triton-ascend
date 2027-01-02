@@ -19,7 +19,7 @@
 # THE SOFTWARE.
 """Data plans and build/cache management for the fixed native Ascend launcher."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import importlib.util
@@ -30,6 +30,7 @@ import re
 import sysconfig
 import tempfile
 from types import MappingProxyType
+from typing import Optional
 
 from triton import knobs
 from triton.runtime.cache import get_cache_manager, get_dump_manager
@@ -108,10 +109,12 @@ class LaunchSpec:
     profile_scratch_size: int = 0
     # Full effective MIX capacity is bound by the generated submission guard.
     l1_capacity: int = 0
+    l1_contract: Optional[dict] = field(default=None, repr=False, compare=False)
 
     def as_dict(self):
-        result = asdict(self)
+        result = vars(self).copy()
         result.pop("l1_capacity")
+        result.pop("l1_contract")
         if not self.grid_contract_version:
             for key in ("grid_contract_version", "batch_axis", "batch_factor"):
                 result.pop(key)
@@ -216,21 +219,17 @@ def make_launch_spec(metadata, npu_utils):
         if candidate in (1, 2, 3, 4):
             task_type = candidate
     physical = npu_utils.get_aivector_core_num() if metadata.mix_mode == "aiv" else npu_utils.get_aicore_num()
-    from .l1_launch_contract import SPLIT_KIND, validate_launch_metadata
-    validate_launch_metadata(metadata, coalesce_factor)
+    from .l1_launch_contract import validate_launch_metadata
+    l1_contract = validate_launch_metadata(metadata, coalesce_factor)
     l1_capacity = 0
-    if getattr(metadata, "l1_program_split_kind", None) == SPLIT_KIND:
+    if l1_contract is not None:
         if transforms is not None:
             raise RuntimeError("L1 staging launch contract cannot be combined with program-grid transforms")
-        mapping = metadata.l1_program_split_runtime_contract["launch"]
-        l1_capacity = npu_utils.get_aicore_num()
-        flags = (flags & ~AUTO_MAP) | L1_PAIRS
-        if mapping["distribution"] in ("adaptive", "resident_adaptive"):
-            flags |= L1_ADAPTIVE
-            l1_capacity = min(l1_capacity, npu_utils.get_aivector_core_num() // 2)
+        l1_capacity = min(npu_utils.get_aicore_num(), npu_utils.get_aivector_core_num() // 2)
+        flags = (flags & ~AUTO_MAP) | L1_PAIRS | L1_ADAPTIVE
         if not 0 < l1_capacity <= (1 << 31) - 1:
             raise RuntimeError("invalid physical MIX core limit")
-        physical = min(l1_capacity, mapping.get("resident_stride", l1_capacity))
+        physical = min(l1_capacity, l1_contract["launch"].get("resident_stride", l1_capacity))
     batch = transforms if transforms is not None and transforms["version"] == 3 else None
     return LaunchSpec(
         profile_scratch_size=int(getattr(metadata, "profile_scratch_size", 0) or 0),
@@ -239,6 +238,7 @@ def make_launch_spec(metadata, npu_utils):
         batch_factor=batch["transforms"][0]["factor"] if batch else 1,
         flags=flags,
         l1_capacity=l1_capacity,
+        l1_contract=l1_contract,
         workspace_size=max(int(getattr(metadata, "workspace_size", 0)), 0),
         ordered_locks=ordered,
         unordered_locks=unordered,

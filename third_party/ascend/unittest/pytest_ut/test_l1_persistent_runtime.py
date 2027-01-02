@@ -8,7 +8,6 @@ import pytest
 from triton.backends.ascend.l1_launch_contract import (
     emit_runtime_guards,
     validate_runtime_contract,
-    physical_block_count,
 )
 
 
@@ -19,7 +18,7 @@ def assign_npu():
 
 def contract():
     return {
-        "launch": {"distribution": "half_grid", "allow_odd_grid": False}, "guard": {
+        "launch": {"distribution": "adaptive", "allow_odd_grid": False}, "guard": {
             "kind": "persistent_tiles", "tile_mode": "full", "tile": {"rows": 16, "cols": 2048, "element_bits": 32},
             "roles": {
                 "inputs": [{"arg": 2, "type": "*fp32"}], "output": {"arg": 3, "type": "*fp32"}, "logical_programs":
@@ -38,7 +37,6 @@ def test_both_compiled_apis(tmp_path, capfd, grid_source):
     # A specialized source argument sits between the pointers and the counts.
     signature = {0: "*fp32", 1: "*fp32", 2: "i32", 3: "i32", 4: "i32", 5: "i32"}
     definition, py, exported = emit_runtime_guards(c, {2: 1}, signature, 32)
-    assert physical_block_count(c) == "gridX / 2"
     assert "persistent_grid_count_mismatch" in py and "persistent_grid_count_mismatch" in exported
     source = tmp_path / "guard.cpp"
     source.write_text(

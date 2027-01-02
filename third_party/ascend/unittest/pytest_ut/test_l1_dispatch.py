@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace, ModuleType
 import sys
 import pytest
-from test_l1_scoring import candidate, PACKAGE, scoring
+from l1_reference_score import PACKAGE
+from test_l1_scoring import candidate
 
 dispatch = importlib.import_module(PACKAGE + '.l1_dispatch')
 pytestmark = pytest.mark.backend('cpu')
@@ -15,26 +16,40 @@ def dynamic():
     return candidate(cols=['arg', 32, 4])
 
 
+def make_dispatch(monkeypatch, score, src):
+    calls = []
+    ordinary = SimpleNamespace(
+        function=222, packed_metadata={}, launch_metadata=lambda *args: None,
+        run=lambda *args: calls.append('ordinary'))
+    monkeypatch.setattr(dispatch, 'load_companion', lambda *_: ordinary)
+    meta = SimpleNamespace(l1_program_split_profitability={'candidate': score},
+                           l1_dispatch={'ordinary_binary_sha256': 'ordinary-sha', 'l1_binary_sha256': 'l1-sha'})
+    launcher = dispatch.L1Dispatch(src, meta, lambda *args: calls.append('l1'), lambda *args: None, compile_only=True)
+    return launcher, calls
+
+
 @pytest.mark.parametrize('width,variant', [(2048, 'ordinary'), (1632, 'l1'), (1024, 'l1')])
-def test_actual_arguments_select_both_variants(width, variant):
-    assert dispatch.select_variant(dynamic(), {4: width}, [128])['variant'] == variant
+def test_specialized_arguments_select_both_variants(monkeypatch, width, variant):
+    src = SimpleNamespace(fn=SimpleNamespace(arg_names=['x', 'out', 'tile', 'cols']), constants={(2, ): 2048},
+                          signature={(3, ): 'i32', (2, ): 'constexpr', (1, ): '*fp32', (0, ): '*fp32'})
+    launcher, calls = make_dispatch(monkeypatch, dynamic(), src)
+    launcher(128, 1, 1, 0, 111, {}, None, None, None, object(), object(), 2048, width)
+    assert calls == [variant]
 
 
-def test_threshold_unknown_and_one_tile_are_separate():
+def test_threshold_unknown_and_one_tile_are_separate(monkeypatch):
+    src = SimpleNamespace(signature={0: '*fp32', 1: '*fp32', 2: 'i32'})
     c = candidate(work=2560)
-    assert dispatch.select_variant(c, {}, [1])['reason'] == 'at_most_one_work_tile_per_aiv'
-    assert dispatch.select_variant(c, {}, [57])['variant'] == 'l1'  # Exact 40, two tiles.
-    assert dispatch.select_variant(dynamic(), {}, [128])['variant'] == 'l1'
+    launcher, _ = make_dispatch(monkeypatch, c, src)
+    assert launcher.decision([1], [None] * 3)['reason'] == 'at_most_one_work_tile_per_aiv'
+    assert launcher.decision([57], [None] * 3)['variant'] == 'l1'  # Exact 40, two tiles.
+    launcher, _ = make_dispatch(monkeypatch, dynamic(), src)
+    assert launcher.decision([128], [object(), object(), None])['variant'] == 'l1'
     del c['work']
     del c['reduction_score']
     c.update(conditional_bf16_work=1, conditional_bf16_reason='requires_verified_fp32_promotion_lowering')
-    assert dispatch.select_variant(c, {}, [128])['variant'] == 'l1'
-
-
-def test_specialized_argument_positions():
-    src = SimpleNamespace(fn=SimpleNamespace(arg_names=['x', 'out', 'tile', 'cols']), constants={(2, ): 2048},
-                          signature={(3, ): 'i32', (2, ): 'constexpr', (1, ): '*fp32', (0, ): '*fp32'})
-    assert dispatch.public_arguments(src, [object(), object(), 2048, 900]) == {4: 900}
+    launcher, _ = make_dispatch(monkeypatch, c, src)
+    assert launcher.decision([128], [None] * 3)['variant'] == 'l1'
 
 
 class Cache:

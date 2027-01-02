@@ -239,7 +239,8 @@ class NPULauncher(object):
         self._l1_dispatch = None
         if self.launch_spec.l1_capacity:
             from .l1_launch_contract import export_guard_source
-            source = export_guard_source(metadata, constants, self.signature, self.launch_spec.l1_capacity)
+            source = export_guard_source(metadata, constants, self.signature, self.launch_spec.l1_capacity,
+                                         validated_contract=self.launch_spec.l1_contract)
             self._so_launcher_path = export_launcher(self.launch_spec, self._argument_types, self._runtime_path,
                                                      metadata.debug, l1_source=source)
             spec = importlib.util.spec_from_file_location("__triton_launcher", self._so_launcher_path)

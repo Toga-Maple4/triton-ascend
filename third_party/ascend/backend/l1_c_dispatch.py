@@ -39,7 +39,7 @@ def export(dispatch, primary_path, primary_function):
     return descriptor
 
 
-def emit(metadata, constants, signature, c_guard, cpp_type):
+def emit(metadata, constants, signature, cpp_type):
     if getattr(metadata, 'l1_dispatch', None) is None:
         return ''
     if any(not isinstance(ty, str) or ty.startswith('tensordesc') for ty in signature.values()):
@@ -67,9 +67,8 @@ def emit(metadata, constants, signature, c_guard, cpp_type):
   }}''')
     manifest = metadata.l1_dispatch
     key = identity(metadata.l1_program_split_profitability['candidate'])
-    # The same generated safety predicate is used by Python, the original C
-    # launcher, and this pre-dispatch check. No ordinary fallback on guard failure.
-    validator = c_guard.replace('return;', 'return false;')
+    # Reuse the original C launcher's validation before scoring.
+    # No ordinary fallback on guard failure.
     return '''
 #include <type_traits>
 struct L1ScoreResultV1 { int variant; const char *reason; double score; };
@@ -79,10 +78,6 @@ using L1SingleLaunchV1 = void (*)(const char*,cann_func_handle,cann_stream,int,i
 struct L1VariantV1 { const char *name; cann_func_handle function; L1SingleLaunchV1 launch; const char *binary_sha256; };
 struct L1DispatchV1 { uint32_t version,size; const char *score_identity; L1ScoreFunctionV1 select; L1VariantV1 l1,ordinary; };
 struct L1DispatchResultV1 { int status,variant; const char *reason,*binary_sha256; double score; };
-static bool l1_dispatch_domain(int gridX,int gridY,int gridZ,const void* const* kernel_args,const size_t*arg_sizes,int num_args) {
-''' + validator + '''
-  return true;
-}
 extern "C" int triton_launch_kernel_v2(const L1DispatchV1 *d,cann_stream stream,
   int gridX,int gridY,int gridZ,const int64_t *shapes_data,const int *shape_dims,int num_tensors,
   const int *tensor_kinds,const void* const*kernel_args,const size_t*arg_sizes,int num_args,L1DispatchResultV1 *result) {
@@ -97,7 +92,7 @@ extern "C" int triton_launch_kernel_v2(const L1DispatchV1 *d,cann_stream stream,
   if(num_args!=''' + str(
         len(public)) + ''' || !kernel_args || !arg_sizes) return fail(2,"invalid public argument count");
   ''' + '\n  '.join(checks) + '''
-  if(!l1_dispatch_domain(gridX,gridY,gridZ,kernel_args,arg_sizes,num_args)) return fail(2,"invalid launch domain");
+  if(!split_c(gridX,gridY,gridZ,kernel_args,arg_sizes,num_args)) return fail(2,"invalid launch domain");
   int64_t grid[3]={gridX,gridY,gridZ},values[''' + str(len(public) + 2) + ''']={};
   uint8_t known[''' + str(len(public) + 2) + ''']={};
   ''' + '\n  '.join(loads) + '''

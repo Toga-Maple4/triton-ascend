@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 import pytest
+from l1_contract_fixtures import native_grid_probe_source
 
 # This contract-only module needs neither a Triton extension nor a device.
 path = Path(__file__).resolve().parents[2] / "backend/l1_launch_contract.py"
@@ -23,7 +24,7 @@ def contract():
     arg = lambda index, ty: {"arg": index, "type": ty}
     return {
         "launch":
-        {"distribution": "resident_pairs", "resident_stride": 28, "allow_odd_grid": True, "logical_grid":
+        {"distribution": "resident_adaptive", "resident_stride": 28, "allow_odd_grid": True, "logical_grid":
          "xyz"}, "guard": {
              "kind": "program_tiles", "tile_mode": "partial", "tile": {"rows": 256, "cols": 128, "element_bits": 16},
              "roles": {
@@ -34,14 +35,10 @@ def contract():
     }
 
 
-@pytest.mark.parametrize("distribution,stride,device_limit", [
-    ("resident_pairs", 28, 28),
-    ("resident_adaptive", 5, 11),
-    ("resident_adaptive", 11, 5),
-])
-def test_program_grid_and_stride_predicate(tmp_path, distribution, stride, device_limit):
+@pytest.mark.parametrize("stride,device_limit", [(28, 28), (5, 11), (11, 5)])
+def test_program_grid_and_stride_predicate(tmp_path, stride, device_limit):
     c = contract()
-    c["launch"].update(distribution=distribution, resident_stride=stride)
+    c["launch"]["resident_stride"] = stride
     definition, _, _ = contract_module.emit_runtime_guards(c, {},
                                                            {0: "*bf16", 1: "*bf16", 2: "*fp32", 3: "i32", 4: "i32"},
                                                            device_limit)
@@ -49,20 +46,24 @@ def test_program_grid_and_stride_predicate(tmp_path, distribution, stride, devic
     src.write_text('#include <cstdint>\n#include <algorithm>\n' + definition +
                    '\nextern "C" bool valid(int x,int y,int z,int64_t a,int64_t b) {'
                    'return valid_program_tiles(x,y,z,a,b);}\n' +
-                   'extern "C" int blocks(int gridX,int gridY,int gridZ) { return ' +
-                   contract_module.physical_block_count(c, device_limit) + ';}\n')
-    subprocess.run(["c++", "-shared", "-fPIC", str(src), "-o", str(shared)], check=True)
+                   native_grid_probe_source(min(stride, device_limit)))
+    headers = path.parent / "launcher_src"
+    subprocess.run(["c++", "-std=c++17", "-shared", "-fPIC", "-I" + str(headers),
+                    str(src), "-o", str(shared)], check=True)
     library = ctypes.CDLL(str(shared))
     valid = library.valid
     valid.argtypes = [ctypes.c_int] * 3 + [ctypes.c_int64] * 2
     valid.restype = ctypes.c_bool
+    library.blocks.argtypes = [ctypes.c_int] * 3
+    library.blocks.restype = ctypes.c_int
     for grid in ((1, 1, 1), (1, 2, 2), (5, 1, 1), (3, 2, 1), (4, 128, 1), (3, 5, 7), (57, 1, 1)):
         programs = grid[0] * grid[1] * grid[2]
-        groups = min((programs + 1) // 2, stride)
-        if distribution == "resident_adaptive" and programs <= min(stride, device_limit):
-            groups = programs
-        assert valid(*grid, 128, 131) == (groups <= device_limit)
-        assert library.blocks(*grid) == groups
+        pairs = (programs + 1) // 2
+        # A cap below the compiled resident stride must not drop groups that
+        # own logical work. The guard rejects such a native launch.
+        assert valid(*grid, 128, 131) == (min(pairs, stride) <= device_limit)
+        physical_limit = min(stride, device_limit)
+        assert library.blocks(*grid) == (programs if programs <= physical_limit else min(pairs, physical_limit))
     for grid in ((0, 1, 1), (1, -1, 1), (1, 1, 0), (1 << 30, 2, 1), (1 << 30, 1, 2), ((1 << 31) - 1, (1 << 31) - 1, 2)):
         assert not valid(*grid, 128, 128)
     # Source rows retain their exact live width, which may be narrower than

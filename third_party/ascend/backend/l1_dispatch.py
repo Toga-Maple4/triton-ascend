@@ -22,11 +22,11 @@ class DispatchDecision(TypedDict):
     variant: Literal['ordinary', 'l1']
     reason: str
     score: Optional[float]
+    binary_sha256: str
 
 
 def needs_companion(candidate):
-    validate_candidate_score(candidate)
-    kind = candidate['geometry'].get('kind')
+    kind = candidate.get('geometry', {}).get('kind') if candidate is not None else None
     # Depth is launch-dependent even when work is unknown or the transfer score
     # is static. Unsupported metadata/loop trip domains remain single-variant.
     return kind in ('program_tiles', 'flat_tiles', 'tiles_2d', 'persistent_tiles')
@@ -48,10 +48,6 @@ def validate_descriptor(record, candidate):
         raise RuntimeError('invalid L1 staging runtime dispatch descriptor')
 
 
-def select_variant(candidate, arguments, logical_grid) -> DispatchDecision:
-    return dict(version=1, policy=POLICY, **prepare(candidate).select(arguments, logical_grid))
-
-
 def public_argument_indices(src):
     """Map original Python call positions to the specialized TTAdapter ABI."""
 
@@ -68,10 +64,6 @@ def public_argument_indices(src):
         raise RuntimeError('L1 staging dispatch requires a flat public argument ABI')
     public = [i for i, ty in signature if i not in constants and ty != 'constexpr']
     return public
-
-
-def public_arguments(src, arguments):
-    return {abi + 2: arguments[i] for abi, i in enumerate(public_argument_indices(src)) if type(arguments[i]) is int}
 
 
 def prepare_companion(metadata, ordinary_metadata, binary, l1_binary):
@@ -110,6 +102,7 @@ def load_companion(src, metadata):
             == 1 and record['policy'] == POLICY and record['binary'] == BINARY and record['metadata'] == METADATA):
         raise RuntimeError('invalid cached L1 staging dispatch manifest')
     candidate = metadata.l1_program_split_profitability['candidate']
+    validate_candidate_score(candidate)
     if not needs_companion(candidate):
         raise RuntimeError('L1 staging dispatch manifest has no launch-dependent decision')
     cache = get_cache_manager(metadata.hash)
@@ -141,7 +134,7 @@ class L1Dispatch:
         if not compile_only:
             self.ordinary._init_handles()  # Preload before graph capture.
 
-    def decision(self, grid, arguments):
+    def decision(self, grid, arguments) -> DispatchDecision:
         values = {
             abi + 2: arguments[index]
             for abi, index in enumerate(self.public_indices)

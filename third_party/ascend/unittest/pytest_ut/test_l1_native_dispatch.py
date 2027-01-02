@@ -1,7 +1,8 @@
 """One native production evaluator shared by Python and the versioned C API."""
 import importlib
 import pytest
-from test_l1_scoring import candidate, const, binary, scoring, PACKAGE
+from l1_reference_score import PACKAGE, evaluate_candidate_score
+from test_l1_scoring import candidate, const, binary
 
 native = importlib.import_module(PACKAGE + '.l1_native_score')
 dispatch = importlib.import_module(PACKAGE + '.l1_dispatch')
@@ -23,7 +24,7 @@ def test_native_matches_exact_reference(cols):
     prepared = native.prepare(c)
     for width in [1, 32, 127, 128, 1024, 1632, 1633, 2048, 2049, 2**31 - 1]:
         for grid in [[128], [128, 2]]:
-            old = scoring.evaluate_candidate_score(c, {4: width}, grid)
+            old = evaluate_candidate_score(c, {4: width}, grid)
             result = prepared.select({4: width}, grid)
             assert result['variant'] == ('ordinary' if old['decision'] == 'filtered' else 'l1'), (width, grid, old,
                                                                                                   result)
@@ -64,10 +65,17 @@ def test_exported_c_uses_the_same_native_selection(tmp_path, work, scalar_type):
     meta = SimpleNamespace(l1_dispatch={'l1_binary_sha256': 'primary', 'ordinary_binary_sha256': 'ordinary'},
                            l1_program_split_profitability={'candidate': c})
     signature = {0: '*fp32', 1: '*fp32', 2: scalar_type}
-    guard = 'if (gridX<=0 || gridY<=0 || gridZ<=0) return;'
     from triton.backends.ascend.launcher import ty_to_cpp
-    generated = api.emit(meta, {}, signature, guard, ty_to_cpp)
-    code = '#include <cstdint>\n#include <cstddef>\n#include <cstring>\nusing cann_func_handle=void*;using cann_stream=void*;\n' + generated
+    generated = api.emit(meta, {}, signature, ty_to_cpp)
+    code = """
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+using cann_func_handle=void*;using cann_stream=void*;
+static bool split_c(int x, int y, int z, const void *const *, const size_t *, int) {
+    return x > 0 && y > 0 && z > 0;
+}
+""" + generated
     source = tmp_path / 'dispatch.cpp'
     source.write_text(code)
     library = tmp_path / 'dispatch.so'
@@ -130,7 +138,7 @@ def test_exported_c_uses_the_same_native_selection(tmp_path, work, scalar_type):
 def test_native_representation_limit_is_explicit_unknown():
     result = native.prepare(candidate(work=1e-300)).select({}, [128])
     assert result == {'variant': 'l1', 'reason': 'native_score_integer_overflow', 'score': None}
-    assert scoring.evaluate_candidate_score(candidate(work=1e-300), {}, [1])['decision'] == 'filtered'
+    assert evaluate_candidate_score(candidate(work=1e-300), {}, [1])['decision'] == 'filtered'
 
 
 def test_native_policy_enters_only_l1_option_identity(monkeypatch):

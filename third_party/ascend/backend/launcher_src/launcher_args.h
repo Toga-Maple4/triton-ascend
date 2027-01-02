@@ -196,6 +196,10 @@ inline void validateSpec(const TritonNpuLaunchSpecV1 &spec) {
     throw std::invalid_argument(
         "adaptive placement requires an L1 pair mapping");
   if ((spec.flags & TRITON_NPU_L1_PAIRS) &&
+      !(spec.flags & TRITON_NPU_L1_ADAPTIVE))
+    throw std::invalid_argument(
+        "obsolete L1 placement; rebuild the kernel with the matching compiler pair");
+  if ((spec.flags & TRITON_NPU_L1_PAIRS) &&
       (!spec.physical_blocks || spec.coalesce_factor != 1 ||
        spec.coalesce_axis != -1 ||
        (spec.flags & (TRITON_NPU_AUTO_MAP | TRITON_NPU_IAT | TRITON_NPU_PTSM |
@@ -322,9 +326,7 @@ inline LaunchGrid prepareGrid(const LaunchSpec &spec, const int32_t *input) {
     const auto pairs =
         std::min((blocks + 1) / 2, uint64_t{spec.physical_blocks});
     result.physicalBlocks =
-        (spec.flags & TRITON_NPU_L1_ADAPTIVE) && blocks <= spec.physical_blocks
-            ? blocks
-            : pairs;
+        blocks <= spec.physical_blocks ? blocks : pairs;
     return result;
   }
   // physicalBlocks is the value handed to CANN as block_dim and stays 32-bit.

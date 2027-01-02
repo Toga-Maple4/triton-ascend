@@ -15,7 +15,6 @@ from triton.backends.ascend.l1_launch_contract import (
     validate_compile_result,
     emit_runtime_guards,
     validate_launch_metadata,
-    emit_launch_guards,
 )
 from l1_contract_fixtures import (
     CONTRACT,

@@ -105,9 +105,8 @@ def _read_program_split_result(path: Path, metadata: dict) -> None:
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"missing or invalid program-split result: {path}") from exc
     from copy import deepcopy
-    from triton.backends.ascend.l1_launch_contract import SCHEMA_VERSION, validate_compile_result, validate_profitability
-    validate_compile_result(result, metadata)
-    validate_profitability(result.get("profitability"))
+    from triton.backends.ascend.l1_launch_contract import SCHEMA_VERSION, validate_compile_result
+    validate_compile_result(result, metadata, require_profitability=True)
     # Install only validated facts; a failure must leave metadata untouched.
     for key in list(metadata):
         if key.startswith("l1_program_split_"):
